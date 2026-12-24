@@ -1,0 +1,190 @@
+{
+  "manifestVersion": 2,
+  "id": "oneinone",
+  "publisher": "chenzhi-clude",
+  "name": "oneinone 事务中枢",
+  "version": "0.1.0",
+  "description": "基于钉钉官方 dws 全量监控单聊与群消息，通过轻量分诊将任务路由给 Orca Agent/Worktree（数据核查、执行操作、项目开发、修复 Bug），内置只读硬护栏与分级回复确认。",
+  "repository": "https://github.com/chenzhi-clude/oneinone",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.300"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "oneinone-inbox",
+        "title": "oneinone 事务中枢",
+        "icon": "bot",
+        "entry": "panel/index.html",
+        "ui": "html",
+        "whenHidden": "keep"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "oneinone-status",
+        "text": "oneinone: 待启动",
+        "icon": "bot",
+        "tone": "neutral",
+        "tooltip": "oneinone 钉钉事务分诊中枢",
+        "alignment": "right",
+        "command": "oneinone.toggleListener"
+      }
+    ],
+    "commands": [
+      {
+        "id": "oneinone.toggleListener",
+        "title": "oneinone: 启动/停止钉钉监听",
+        "when": "global"
+      },
+      {
+        "id": "oneinone.refreshDiscovery",
+        "title": "oneinone: 刷新 Orca 项目与 Agent 列表",
+        "when": "global"
+      },
+      {
+        "id": "oneinone.simulateDemo",
+        "title": "oneinone: 运行本地模拟事务演示",
+        "when": "global"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      }
+    ],
+    "hooks": [
+      {
+        "event": "agent.tool.before",
+        "onError": "pass"
+      }
+    ],
+    "settings": [
+      {
+        "key": "dwsPath",
+        "title": "DWS CLI 路径",
+        "description": "本机钉钉官方 dws 可执行文件路径或命令名。",
+        "type": "string",
+        "default": "dws"
+      },
+      {
+        "key": "dwsProfile",
+        "title": "DWS 账号 Profile",
+        "description": "指定钉钉账号 profile（留空使用当前默认登录账号）。",
+        "type": "string",
+        "default": "",
+        "placeholder": "留空使用默认账号"
+      },
+      {
+        "key": "orcaCliPath",
+        "title": "Orca CLI 路径",
+        "description": "用于查询已安装 Agent 与 Bot 列表的 Orca CLI 命令。",
+        "type": "string",
+        "default": "orca"
+      },
+      {
+        "key": "listenDirect",
+        "title": "监听全量单聊 (all-direct)",
+        "description": "启动独立的 dws all-direct NDJSON 长连接监听。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "listenGroup",
+        "title": "监听全量群聊 (all-group)",
+        "description": "启动独立的 dws all-group NDJSON 长连接监听。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "debounceSec",
+        "title": "消息防抖聚合窗口（秒）",
+        "description": "同一会话连续碎消息合并等待时长。",
+        "type": "integer",
+        "default": 15,
+        "minimum": 2,
+        "maximum": 120
+      },
+      {
+        "key": "triageMode",
+        "title": "分诊引擎模式",
+        "description": "默认复用 Orca 自带管理的 Agent 订阅进行分诊，无需单独配置 API Key。",
+        "type": "string",
+        "enum": ["orca-agent", "openai-api", "heuristic"],
+        "enumLabels": [
+          "Orca 自带 Agent 订阅（推荐）",
+          "OpenAI 兼容 API Key",
+          "仅启发式规则（离线）"
+        ],
+        "default": "orca-agent"
+      },
+      {
+        "key": "triageOrcaAgent",
+        "title": "分诊使用的 Orca Agent",
+        "description": "当分诊模式为 orca-agent 时使用的已登录 CLI Agent ID。",
+        "type": "string",
+        "default": "claude",
+        "placeholder": "留空使用 Orca 默认 Agent"
+      },
+      {
+        "key": "triageOrcaModel",
+        "title": "分诊快模型（可选）",
+        "description": "可选传给 Orca Agent 的轻量模型名，用于提速与节省额度。",
+        "type": "string",
+        "default": "",
+        "placeholder": "可选快模型，如 claude-haiku-4-5"
+      },
+      {
+        "key": "enableScreenshotDownload",
+        "title": "自动下载消息截图给 Orca Agent",
+        "description": "自动下载钉钉消息中的图片/截图到本机临时目录并交给 Orca Agent 读取（24 小时自动清理）",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "triageBaseUrl",
+        "title": "分诊模型 API Base URL",
+        "description": "仅在 triageMode 为 openai-api 时生效（如 DeepSeek、通义千问、OpenAI）。",
+        "type": "string",
+        "default": "https://api.deepseek.com/v1"
+      },
+      {
+        "key": "triageModel",
+        "title": "分诊模型名称",
+        "description": "仅在 triageMode 为 openai-api 时生效的轻量模型名。",
+        "type": "string",
+        "default": "deepseek-chat"
+      },
+      {
+        "key": "autoStartListener",
+        "title": "启动时自动恢复钉钉监听",
+        "description": "打开 Orca 并启用插件时自动拉起 dws 长连接。",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "enableReadOnlyGuardrail",
+        "title": "启用工具硬护栏 (agent.tool.before)",
+        "description": "强制限制 data-check 任务只读，拦截未批准的 ops-action 变更操作。",
+        "type": "boolean",
+        "default": true
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "workspace:create" },
+    { "kind": "agent:read" },
+    { "kind": "agent:launch" },
+    { "kind": "terminal:read" },
+    { "kind": "notifications:show" },
+    { "kind": "storage:own" },
+    { "kind": "secrets:own" },
+    { "kind": "settings:own" }
+  ]
+}

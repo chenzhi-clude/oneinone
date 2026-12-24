@@ -1,0 +1,17 @@
+{
+  "name": "oneinone",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "Orca native plugin for DingTalk (dws) full IM monitoring, lightweight triage, task routing, and guardrail-protected replies.",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.ts",
+    "validate:manifest": "node scripts/validate-manifest.ts",
+    "simulate": "node scripts/simulate.ts",
+    "check": "npm run validate:manifest && npm test && npm run simulate"
+  }
+}
