@@ -43,6 +43,9 @@ export interface DingTalkImEvent {
   conversationId: string;
   senderName: string;
   senderOpenDingtalkId: string;
+  senderUserId?: string;
+  senderUnionId?: string;
+  isSelf?: boolean;
   messageId: string;
   content: string;
   timestamp: number;
@@ -65,6 +68,7 @@ export interface MessageBatch {
   conversationId: string;
   senderName: string;
   senderOpenDingtalkId: string;
+  senderUserId?: string;
   anchorMessageId: string;
   messages: DingTalkImEvent[];
   combinedText: string;
@@ -73,6 +77,13 @@ export interface MessageBatch {
   imageErrors: string[];
   startedAt: number;
   flushedAt: number;
+}
+
+export interface DwsSelfIdentity {
+  userId?: string;
+  openDingTalkId?: string;
+  unionId?: string;
+  name?: string;
 }
 
 export interface DwsProfileInfo {
@@ -128,6 +139,7 @@ export interface EnvironmentStatus {
   dwsFound: boolean;
   dwsResolvedPath: string;
   dwsProfiles: DwsProfileInfo[];
+  selfIdentity?: DwsSelfIdentity;
   dwsError?: string;
   orcaCliResolvedPath: string;
   bots: LocalOrcaBot[];
@@ -164,6 +176,7 @@ export interface DingTalkDeliveryRecord {
   scope: ChatScope;
   conversationId: string;
   openDingTalkId?: string;
+  senderUserId?: string;
   targetId: string;
   senderName: string;
   content: string;
@@ -183,11 +196,14 @@ export interface PendingReplyDraft {
   scope: ChatScope;
   targetId: string;
   conversationId?: string;
+  openDingTalkId?: string;
+  senderUserId?: string;
   senderName?: string;
   botName: string;
   markdown: string;
   status: 'pending' | 'sent' | 'rejected' | 'failed';
   error?: string;
+  simulated?: boolean;
   createdAt: number;
   updatedAt: number;
 }

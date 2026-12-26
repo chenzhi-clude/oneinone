@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -213,7 +213,7 @@ describe('OneInOneEngine Bot Bridge integration', () => {
     }
   });
 
-  it('sends reply immediately via dws when replyMode is auto', async () => {
+  it('sends reply immediately via dws with --yes -f json on real DM when replyMode is auto, and isolates simulated drafts', async () => {
     const tempRoot = mkdtempSync(join(tmpdir(), 'oneinone-auto-'));
     const botsDir = join(tempRoot, 'bots');
     mkdirSync(botsDir, { recursive: true });
@@ -244,7 +244,33 @@ describe('OneInOneEngine Bot Bridge integration', () => {
 
     try {
       await engine.init({ mcpPort: 0, dwsPath: 'dws', targetBot: '钉钉总管', replyMode: 'auto' });
-      const delivery = await engine.simulateToBot({ scope: 'direct', senderName: '王五', text: '帮我看下状态' });
+      const realOpenId = 'Dabcdefgh12345678';
+      const delivery = await engine.handleBatch({
+        batchId: 'b_real_dm',
+        scope: 'direct',
+        conversationId: 'cid_dm_real',
+        senderName: '王五',
+        senderOpenDingtalkId: realOpenId,
+        anchorMessageId: 'm_dm_1',
+        messages: [
+          {
+            eventId: 'ev_dm_1',
+            scope: 'direct',
+            conversationId: 'cid_dm_real',
+            senderName: '王五',
+            senderOpenDingtalkId: realOpenId,
+            messageId: 'm_dm_1',
+            content: '帮我看下状态',
+            timestamp: Date.now()
+          }
+        ],
+        combinedText: '[王五] 帮我看下状态',
+        contextMessages: [],
+        images: [],
+        imageErrors: [],
+        startedAt: Date.now(),
+        flushedAt: Date.now()
+      });
       assert.ok(delivery);
 
       const res = await engine.handleMcpReply({
@@ -254,9 +280,111 @@ describe('OneInOneEngine Bot Bridge integration', () => {
       assert.equal(res.ok, true);
       assert.equal(res.status, 'sent');
       assert.equal(dwsSent.length, 1);
-      assert.equal(dwsSent[0][dwsSent[0].indexOf('--open-dingtalk-id') + 1], 'sim_user_001');
+      assert.equal(dwsSent[0][dwsSent[0].indexOf('--open-dingtalk-id') + 1], realOpenId);
+      assert.equal(dwsSent[0].includes('--yes'), true);
+      assert.equal(dwsSent[0][dwsSent[0].indexOf('-f') + 1], 'json');
       assert.equal(engine.getSnapshot().drafts.length, 0);
       assert.equal(engine.getSnapshot().deliveries[0].status, 'replied');
+
+      // Simulated test message in confirm mode must NOT call real dws
+      await engine.updateConfig({ replyMode: 'confirm' });
+      const simDelivery = await engine.simulateToBot({ scope: 'group', senderName: '测试同事', text: '测试' });
+      assert.ok(simDelivery);
+      const simReply = await engine.handleMcpReply({ request_id: simDelivery.id, markdown: '已收到' });
+      assert.equal(simReply.status, 'pending_approval');
+      const approved = await engine.approveReplyDraft(simReply.draft_id!);
+      assert.equal(approved.status, 'sent');
+      assert.equal(dwsSent.length, 1, 'simulated draft approval must not call real dws');
+    } finally {
+      await engine.shutdown();
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('filters self-sent direct messages matching dws contact user me identity', async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'oneinone-self-'));
+    const botsDir = join(tempRoot, 'bots');
+    mkdirSync(botsDir, { recursive: true });
+    const fakeDws = join(tempRoot, 'dws');
+    writeFileSync(fakeDws, '#!/bin/sh\n');
+    chmodSync(fakeDws, 0o755);
+    const mock = createMockOrca();
+    const botSendCalls: string[][] = [];
+
+    const execFileFn = async (_cmd: string, args: string[]) => {
+      if (args.includes('contact') && args.includes('me')) {
+        return {
+          stdout: JSON.stringify({
+            result: {
+              userId: 'staff_me_01',
+              openDingTalkId: 'DselfOpenId123456',
+              name: '我自己'
+            }
+          }),
+          stderr: ''
+        };
+      }
+      if (args.includes('profile') && args.includes('list')) {
+        return { stdout: JSON.stringify({ profiles: [] }), stderr: '' };
+      }
+      if (args[0] === 'bot' && args[1] === 'tools' && args[2] === '--bot') {
+        return { stdout: JSON.stringify({ result: { own: [] } }), stderr: '' };
+      }
+      if (args[0] === 'orchestration' && args[1] === 'send') {
+        botSendCalls.push(args);
+        return { stdout: JSON.stringify({ ok: true }), stderr: '' };
+      }
+      return { stdout: '{}', stderr: '' };
+    };
+
+    const engine = new OneInOneEngine({
+      orca: mock.orca,
+      storage: new MemoryStorageBackend(),
+      dwsClient: new DwsClient(execFileFn),
+      execFileFn,
+      botsDir
+    });
+
+    try {
+      await engine.init({ mcpPort: 0, dwsPath: fakeDws, targetBot: '钉钉总管', debounceSec: 2 });
+      const env = await engine.refreshEnvironment();
+      assert.equal(env.selfIdentity?.userId, 'staff_me_01');
+      assert.equal(env.selfIdentity?.openDingTalkId, 'DselfOpenId123456');
+
+      // Self-sent DM matched by openDingTalkId
+      const byOpenId = engine.handleIncomingEvent(
+        {
+          eventId: 'ev_self_1',
+          scope: 'direct',
+          conversationId: 'cid_dm_colleague',
+          senderName: '我自己',
+          senderOpenDingtalkId: 'DselfOpenId123456',
+          messageId: 'm_self_1',
+          content: '我私发给同事的消息',
+          timestamp: Date.now()
+        },
+        { immediate: true }
+      );
+      assert.equal(byOpenId, false);
+
+      // Self-sent DM matched by userId
+      const byUserId = engine.handleIncomingEvent(
+        {
+          eventId: 'ev_self_2',
+          scope: 'direct',
+          conversationId: 'cid_dm_colleague',
+          senderName: '我自己',
+          senderOpenDingtalkId: '',
+          senderUserId: 'staff_me_01',
+          messageId: 'm_self_2',
+          content: '另一条我发的私聊消息',
+          timestamp: Date.now()
+        },
+        { immediate: true }
+      );
+      assert.equal(byUserId, false);
+      assert.equal(botSendCalls.length, 0);
+      assert.equal(engine.getSnapshot().deliveries.length, 0);
     } finally {
       await engine.shutdown();
       rmSync(tempRoot, { recursive: true, force: true });

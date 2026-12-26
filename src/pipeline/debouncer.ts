@@ -89,6 +89,7 @@ export class MessageDebouncer {
     }
     if (
       config.ignoreSenders.includes(event.senderOpenDingtalkId) ||
+      (event.senderUserId ? config.ignoreSenders.includes(event.senderUserId) : false) ||
       config.ignoreSenders.includes(event.senderName)
     ) {
       this.callbacks.onFiltered?.(event, '发送人在忽略名单中');
@@ -161,6 +162,7 @@ export class MessageDebouncer {
       conversationId: anchor.conversationId,
       senderName: anchor.senderName,
       senderOpenDingtalkId: anchor.senderOpenDingtalkId,
+      ...(anchor.senderUserId ? { senderUserId: anchor.senderUserId } : {}),
       anchorMessageId: anchor.messageId,
       messages: bucket.events,
       combinedText: formatBatchText(bucket.events),

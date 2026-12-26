@@ -9,6 +9,7 @@ import type {
   ContextMessage,
   DingTalkImEvent,
   DwsProfileInfo,
+  DwsSelfIdentity,
   ListenerRuntimeStatus,
   StreamRuntimeStatus
 } from '../types.ts';
@@ -280,6 +281,87 @@ function needsWindowsShell(cmd: string): boolean {
   return process.platform === 'win32' && /\.(cmd|bat)$/i.test(cmd);
 }
 
+function formatCliError(err: Error, stdout?: string, stderr?: string): string {
+  const stdErrText = String(stderr ?? '').trim();
+  const stdOutText = String(stdout ?? '').trim();
+
+  for (const raw of [stdErrText, stdOutText]) {
+    if (!raw || !raw.startsWith('{')) continue;
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const nested =
+        parsed.error && typeof parsed.error === 'object' && !Array.isArray(parsed.error)
+          ? (parsed.error as Record<string, unknown>)
+          : parsed;
+      const parts: string[] = [];
+      for (const key of ['message', 'hint', 'reason', 'code']) {
+        const val = nested[key] ?? parsed[key];
+        if (typeof val === 'string' && val.trim() && !parts.includes(val.trim())) {
+          parts.push(val.trim());
+        }
+      }
+      if (parts.length > 0) {
+        return redactSecrets(parts.join(' | '));
+      }
+    } catch {
+      // fall through to plain text
+    }
+  }
+
+  const combined = [stdErrText, stdOutText].filter(Boolean).join(' | ');
+  return redactSecrets(combined || err.message);
+}
+
+export function parseSelfIdentityResponse(raw: unknown): DwsSelfIdentity | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  let candidate: Record<string, unknown> | null = null;
+  if (Array.isArray(obj.result) && obj.result.length > 0 && obj.result[0] && typeof obj.result[0] === 'object') {
+    const first = obj.result[0] as Record<string, unknown>;
+    candidate =
+      first.orgEmployeeModel && typeof first.orgEmployeeModel === 'object'
+        ? (first.orgEmployeeModel as Record<string, unknown>)
+        : first;
+  } else if (obj.orgEmployeeModel && typeof obj.orgEmployeeModel === 'object') {
+    candidate = obj.orgEmployeeModel as Record<string, unknown>;
+  } else if (obj.result && typeof obj.result === 'object' && !Array.isArray(obj.result)) {
+    const res = obj.result as Record<string, unknown>;
+    candidate =
+      res.orgEmployeeModel && typeof res.orgEmployeeModel === 'object'
+        ? (res.orgEmployeeModel as Record<string, unknown>)
+        : res;
+  } else if (obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)) {
+    const data = obj.data as Record<string, unknown>;
+    candidate =
+      data.orgEmployeeModel && typeof data.orgEmployeeModel === 'object'
+        ? (data.orgEmployeeModel as Record<string, unknown>)
+        : data;
+  } else {
+    candidate = obj;
+  }
+
+  const pick = (...keys: string[]): string => {
+    for (const k of keys) {
+      const val = candidate?.[k];
+      if (typeof val === 'string' && val.trim()) return val.trim();
+    }
+    return '';
+  };
+
+  const userId = pick('userId', 'userid', 'user_id');
+  const openDingTalkId = pick('openDingTalkId', 'open_dingtalk_id');
+  const unionId = pick('unionId', 'union_id');
+  const name = pick('name', 'nick', 'displayName', 'display_name');
+
+  if (!userId && !openDingTalkId && !unionId && !name) return null;
+  return {
+    ...(userId ? { userId } : {}),
+    ...(openDingTalkId ? { openDingTalkId } : {}),
+    ...(unionId ? { unionId } : {}),
+    ...(name ? { name } : {})
+  };
+}
+
 export function defaultExecFile(
   cmd: string,
   args: string[],
@@ -300,8 +382,7 @@ export function defaultExecFile(
       },
       (err, stdout, stderr) => {
         if (err) {
-          const message = redactSecrets(stderr?.trim() || err.message);
-          reject(new Error(message));
+          reject(new Error(formatCliError(err, String(stdout ?? ''), String(stderr ?? ''))));
           return;
         }
         resolve({ stdout: String(stdout ?? ''), stderr: String(stderr ?? '') });
@@ -325,6 +406,18 @@ export class DwsClient {
 
   constructor(execFileFn?: ExecFileFn) {
     this.execFileFn = execFileFn ?? defaultExecFile;
+  }
+
+  async getSelfIdentity(dwsPath: string, profile: string = ''): Promise<DwsSelfIdentity | null> {
+    const args: string[] = [];
+    if (profile.trim()) args.push('--profile', profile.trim());
+    args.push('contact', 'user', 'me', '-f', 'json');
+    try {
+      const { stdout } = await this.execFileFn(dwsPath, args, 8000);
+      return parseSelfIdentityResponse(JSON.parse(stdout));
+    } catch {
+      return null;
+    }
   }
 
   async listProfiles(dwsPath: string): Promise<DwsProfileInfo[]> {

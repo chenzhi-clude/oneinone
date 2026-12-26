@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { ChatScope, DingTalkImEvent, ImageRef, QuotedMessage } from '../types.ts';
+import type { ChatScope, DingTalkImEvent, DwsSelfIdentity, ImageRef, QuotedMessage } from '../types.ts';
 
 const IGNORED_ACTION_TYPE_RE = /(read|recall|reaction|group_updated|member_added|member_exited|disbanded)/i;
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|heic)$/i;
@@ -226,9 +226,22 @@ export function parseDwsNdjsonLine(line: string, scope: ChatScope): DingTalkImEv
   }
 
   const conversationId = asString(root.conversation_id || root.open_conversation_id || root.conversationId);
-  const senderOpenDingtalkId = asString(
-    root.sender_open_dingtalk_id || root.senderOpenDingtalkId || root.sender_id || root.senderId
-  );
+  const senderOpenDingtalkId = asString(root.sender_open_dingtalk_id || root.senderOpenDingtalkId);
+  const senderUserId = asString(root.sender_user_id || root.senderUserId || root.sender_id || root.senderId);
+  const senderUnionId = asString(root.sender_union_id || root.senderUnionId);
+  const direction = asString(root.direction).toLowerCase();
+  const senderType = asString(root.sender_type || root.senderType).toLowerCase();
+  const isSelf =
+    root.is_self === true ||
+    root.isSelf === true ||
+    root.from_me === true ||
+    root.fromMe === true ||
+    root.self_sent === true ||
+    root.selfSent === true ||
+    direction === 'outbound' ||
+    direction === 'out' ||
+    direction === 'sent' ||
+    senderType === 'self';
   const senderName = asString(root.sender || root.sender_name || root.senderName) || '未知联系人';
   const rawMsgType = asString(root.msg_type || root.msgType || root.content_type || root.contentType);
   let content = extractContent(root.content ?? root.text ?? root.message);
@@ -236,13 +249,13 @@ export function parseDwsNdjsonLine(line: string, scope: ChatScope): DingTalkImEv
   const now = Date.now();
   const timestamp = asTimestamp(root.event_time ?? root.create_time ?? root.timestamp, now);
 
-  if (!conversationId && !senderOpenDingtalkId) {
+  if (!conversationId && !senderOpenDingtalkId && !senderUserId) {
     return null;
   }
 
-  const effectiveConvId = conversationId || senderOpenDingtalkId;
+  const effectiveConvId = conversationId || senderOpenDingtalkId || senderUserId;
   const fallbackHash = createHash('sha256')
-    .update(`${scope}|${effectiveConvId}|${senderOpenDingtalkId}|${timestamp}|${content}|${rawMsgType}`)
+    .update(`${scope}|${effectiveConvId}|${senderOpenDingtalkId || senderUserId}|${timestamp}|${content}|${rawMsgType}`)
     .digest('hex')
     .slice(0, 16);
 
@@ -284,6 +297,9 @@ export function parseDwsNdjsonLine(line: string, scope: ChatScope): DingTalkImEv
     conversationId: effectiveConvId,
     senderName,
     senderOpenDingtalkId,
+    ...(senderUserId ? { senderUserId } : {}),
+    ...(senderUnionId ? { senderUnionId } : {}),
+    ...(isSelf ? { isSelf: true } : {}),
     messageId: effectiveMsgId,
     content,
     timestamp,
@@ -333,10 +349,42 @@ export function parseDwsStderrLine(line: string): DwsStderrSignal {
   return signal;
 }
 
+export function isSelfSentEvent(event: DingTalkImEvent, self?: DwsSelfIdentity): boolean {
+  if (event.isSelf === true) return true;
+  if (!self) return false;
+
+  const evOpenId = (event.senderOpenDingtalkId || '').trim();
+  const evUserId = (event.senderUserId || '').trim();
+  const evUnionId = (event.senderUnionId || '').trim();
+
+  const selfOpenId = (self.openDingTalkId || '').trim();
+  const selfUserId = (self.userId || '').trim();
+  const selfUnionId = (self.unionId || '').trim();
+  const selfName = (self.name || '').trim();
+
+  if (selfOpenId && evOpenId && evOpenId === selfOpenId) return true;
+  if (selfUserId && ((evUserId && evUserId === selfUserId) || (evOpenId && evOpenId === selfUserId))) return true;
+  if (selfUnionId && evUnionId && evUnionId === selfUnionId) return true;
+
+  if (!evOpenId && !evUserId && !evUnionId && selfName && (event.senderName || '').trim() === selfName) {
+    return true;
+  }
+  return false;
+}
+
+export function looksLikeOpenDingTalkId(value: string): boolean {
+  const trimmed = value.trim();
+  if (trimmed.length < 6) return false;
+  if (trimmed.startsWith('cid')) return false;
+  if (/\s/.test(trimmed)) return false;
+  return trimmed.startsWith('D');
+}
+
 export interface DwsReplyTarget {
   scope: ChatScope;
-  conversationId: string;
-  senderOpenDingtalkId: string;
+  conversationId?: string;
+  senderOpenDingtalkId?: string;
+  senderUserId?: string;
   replyToMessageId?: string;
 }
 
@@ -351,34 +399,116 @@ export function buildDwsReplyArgs(
     args.push('--profile', profile.trim());
   }
 
-  if (useQuoteReply && target.scope === 'group' && target.conversationId && target.replyToMessageId) {
+  const convId = (target.conversationId || '').trim();
+  const openId = (target.senderOpenDingtalkId || '').trim();
+  const userId = (target.senderUserId || '').trim();
+
+  if (useQuoteReply && target.scope === 'group' && convId && target.replyToMessageId) {
     args.push(
       'chat',
       '+messages-reply',
       '--group',
-      target.conversationId,
+      convId,
       '--message-id',
       target.replyToMessageId,
       '--markdown',
-      content
+      content,
+      '--yes',
+      '-f',
+      'json'
     );
     return args;
   }
 
   if (target.scope === 'group') {
-    if (!target.conversationId) {
+    if (!convId) {
       throw new Error('缺少真实 conversation_id，拒绝发送群回复');
     }
-    args.push('chat', '+messages-send', '--as', 'user', '--group', target.conversationId, '--markdown', content);
+    args.push(
+      'chat',
+      '+messages-send',
+      '--as',
+      'user',
+      '--group',
+      convId,
+      '--markdown',
+      content,
+      '--yes',
+      '-f',
+      'json'
+    );
     return args;
   }
 
-  const directId = target.senderOpenDingtalkId || target.conversationId;
-  if (!directId) {
-    throw new Error('缺少真实 sender_open_dingtalk_id，拒绝发送单聊回复');
+  if (openId && looksLikeOpenDingTalkId(openId)) {
+    args.push(
+      'chat',
+      '+messages-send',
+      '--as',
+      'user',
+      '--open-dingtalk-id',
+      openId,
+      '--markdown',
+      content,
+      '--yes',
+      '-f',
+      'json'
+    );
+    return args;
   }
-  args.push('chat', '+messages-send', '--as', 'user', '--open-dingtalk-id', directId, '--markdown', content);
-  return args;
+
+  if (convId) {
+    args.push(
+      'chat',
+      '+messages-send',
+      '--as',
+      'user',
+      '--group',
+      convId,
+      '--markdown',
+      content,
+      '--yes',
+      '-f',
+      'json'
+    );
+    return args;
+  }
+
+  if (userId) {
+    args.push(
+      'chat',
+      '+messages-send',
+      '--as',
+      'user',
+      '--user',
+      userId,
+      '--markdown',
+      content,
+      '--yes',
+      '-f',
+      'json'
+    );
+    return args;
+  }
+
+  if (openId) {
+    args.push(
+      'chat',
+      '+messages-send',
+      '--as',
+      'user',
+      '--open-dingtalk-id',
+      openId,
+      '--markdown',
+      content,
+      '--yes',
+      '-f',
+      'json'
+    );
+    return args;
+  }
+
+  throw new Error('缺少真实会话或用户 ID，拒绝发送单聊回复');
 }
 
 export function buildDwsListenArgs(scope: ChatScope, profile?: string): string[] {

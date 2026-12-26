@@ -137,7 +137,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     orca.log(`[oneinone] bootstrap warning: ${err instanceof Error ? err.message : String(err)}`);
   });
 
-  orca.log('oneinone worker activated (v0.2.2 Bot Bridge)');
+  orca.log('oneinone worker activated (v0.2.3 Bot Bridge)');
 }
 
 export async function deactivate(): Promise<void> {

@@ -5,6 +5,7 @@ import {
   buildDwsMgetDownloadArgs,
   buildDwsReplyArgs,
   buildDwsResourceDownloadArgs,
+  isSelfSentEvent,
   parseDwsNdjsonLine,
   parseDwsStderrLine
 } from '../src/dws/parser.ts';
@@ -79,11 +80,21 @@ describe('dws parser', () => {
     ]);
     assert.deepEqual(
       buildDwsReplyArgs({ scope: 'group', conversationId: 'cid_xyz', senderOpenDingtalkId: 'od_1' }, '已处理', 'corp_a'),
-      ['--profile', 'corp_a', 'chat', '+messages-send', '--as', 'user', '--group', 'cid_xyz', '--markdown', '已处理']
+      ['--profile', 'corp_a', 'chat', '+messages-send', '--as', 'user', '--group', 'cid_xyz', '--markdown', '已处理', '--yes', '-f', 'json']
     );
     assert.deepEqual(
-      buildDwsReplyArgs({ scope: 'direct', conversationId: 'cid_dm', senderOpenDingtalkId: 'od_9' }, '好的'),
-      ['chat', '+messages-send', '--as', 'user', '--open-dingtalk-id', 'od_9', '--markdown', '好的']
+      buildDwsReplyArgs({ scope: 'direct', conversationId: 'cid_dm', senderOpenDingtalkId: 'Dabcdef123456' }, '好的'),
+      ['chat', '+messages-send', '--as', 'user', '--open-dingtalk-id', 'Dabcdef123456', '--markdown', '好的', '--yes', '-f', 'json']
+    );
+    // Non-D openDingTalkId falls back to conversationId (--group) instead of failing DWS validation
+    assert.deepEqual(
+      buildDwsReplyArgs({ scope: 'direct', conversationId: 'cid_dm_only', senderOpenDingtalkId: 'staff_123' }, '收到'),
+      ['chat', '+messages-send', '--as', 'user', '--group', 'cid_dm_only', '--markdown', '收到', '--yes', '-f', 'json']
+    );
+    // Only senderUserId falls back to --user
+    assert.deepEqual(
+      buildDwsReplyArgs({ scope: 'direct', senderUserId: '012345' }, '收到'),
+      ['chat', '+messages-send', '--as', 'user', '--user', '012345', '--markdown', '收到', '--yes', '-f', 'json']
     );
     assert.deepEqual(
       buildDwsReplyArgs(
@@ -92,7 +103,60 @@ describe('dws parser', () => {
         '',
         true
       ),
-      ['chat', '+messages-reply', '--group', 'cid_xyz', '--message-id', 'msg_7', '--markdown', '引用回复']
+      ['chat', '+messages-reply', '--group', 'cid_xyz', '--message-id', 'msg_7', '--markdown', '引用回复', '--yes', '-f', 'json']
+    );
+  });
+
+  it('keeps sender_id separate as senderUserId and detects self-sent events', () => {
+    const parsed = parseDwsNdjsonLine(
+      JSON.stringify({
+        message_id: 'msg_out_1',
+        conversation_id: 'cid_dm_1',
+        sender: '我',
+        sender_id: 'staff_007',
+        sender_union_id: 'union_007',
+        direction: 'outbound',
+        content: '我发给你的私聊'
+      }),
+      'direct'
+    );
+    assert.ok(parsed);
+    assert.equal(parsed.senderOpenDingtalkId, '');
+    assert.equal(parsed.senderUserId, 'staff_007');
+    assert.equal(parsed.senderUnionId, 'union_007');
+    assert.equal(parsed.isSelf, true);
+    assert.equal(isSelfSentEvent(parsed), true);
+
+    const other = parseDwsNdjsonLine(
+      JSON.stringify({
+        message_id: 'msg_in_1',
+        conversation_id: 'cid_dm_1',
+        sender: '同事',
+        sender_id: 'staff_008',
+        sender_open_dingtalk_id: 'Dother123456',
+        content: '在吗'
+      }),
+      'direct'
+    );
+    assert.ok(other);
+    assert.equal(
+      isSelfSentEvent(other, { userId: 'staff_007', openDingTalkId: 'Dself123456', unionId: 'union_007', name: '我' }),
+      false
+    );
+    assert.equal(
+      isSelfSentEvent(other, { userId: 'staff_008', name: '同事' }),
+      true
+    );
+    assert.equal(
+      isSelfSentEvent(other, { openDingTalkId: 'Dother123456' }),
+      true
+    );
+    assert.equal(
+      isSelfSentEvent(
+        { ...other, senderOpenDingtalkId: '', senderUserId: undefined, senderUnionId: undefined, senderName: '我' },
+        { name: '我' }
+      ),
+      true
     );
   });
 

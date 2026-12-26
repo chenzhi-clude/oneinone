@@ -91,22 +91,29 @@
   }
 
   function renderPendingDrafts(snap) {
-    const pending = (snap.drafts || []).filter(d => d.status === 'pending');
-    if (pending.length === 0) return '';
-    return pending.map(d => {
+    const actionable = (snap.drafts || []).filter(d => d.status === 'pending' || d.status === 'failed');
+    if (actionable.length === 0) return '';
+    return actionable.map(d => {
       const val = Object.prototype.hasOwnProperty.call(ui.draftEdits, d.id)
         ? ui.draftEdits[d.id]
         : d.markdown;
+      const isFailed = d.status === 'failed';
+      const isSimulated = Boolean(d.simulated);
+      const btnLabel = isFailed ? '重试发回钉钉' : (isSimulated ? '模拟完成回复' : '确认发回钉钉');
       return `
         <section class="card card-warn">
           <div class="row">
-            <strong>待确认回复钉钉</strong>
-            <span class="pill pill-warn">${d.scope === 'group' ? '群聊' : '单聊'} · ${esc(d.senderName || d.targetId)}</span>
+            <strong>${isFailed ? '回复钉钉失败（可重试）' : '待确认回复钉钉'}</strong>
+            <div class="row-wrap">
+              ${isSimulated ? `<span class="pill">测试</span>` : ''}
+              <span class="pill ${isFailed ? 'pill-err' : 'pill-warn'}">${d.scope === 'group' ? '群聊' : '单聊'} · ${esc(d.senderName || d.targetId)}</span>
+            </div>
           </div>
+          ${isFailed && d.error ? `<div class="err-text">${esc(d.error)}</div>` : ''}
           <textarea data-draft-id="${esc(d.id)}">${esc(val)}</textarea>
           <div class="row-wrap" style="justify-content:flex-end;">
             <button class="btn btn-danger" data-action="reject-draft" data-id="${esc(d.id)}">忽略</button>
-            <button class="btn btn-primary" data-action="approve-draft" data-id="${esc(d.id)}">确认发回钉钉</button>
+            <button class="btn btn-primary" data-action="approve-draft" data-id="${esc(d.id)}">${btnLabel}</button>
           </div>
         </section>
       `;
@@ -118,6 +125,7 @@
     const cfg = snap.config || {};
     const bots = env.bots || [];
     const defaultProfile = (env.dwsProfiles || []).find(p => p.isDefault) || (env.dwsProfiles || [])[0];
+    const identityLabel = env.selfIdentity?.name || (defaultProfile ? (defaultProfile.name || defaultProfile.id) : '');
     const dwsOk = Boolean(env.dwsFound);
     const botOk = Boolean(cfg.targetBot) && env.botToolState === 'attached';
 
@@ -137,7 +145,7 @@
           <div class="step-head">
             <div class="step-title"><span class="step-num ${dwsOk ? 'ok' : ''}">${dwsOk ? '✓' : '1'}</span>钉钉 dws</div>
             ${dwsOk
-              ? `<span class="pill pill-ok">已就绪${defaultProfile ? ` · ${esc(defaultProfile.name || defaultProfile.id)}` : ''}</span>`
+              ? `<span class="pill pill-ok">已就绪${identityLabel ? ` · ${esc(identityLabel)}` : ''}</span>`
               : `<span class="pill pill-err">未检测到</span>`}
           </div>
           ${dwsOk
@@ -412,11 +420,12 @@
         toast(mode === 'auto' ? '已切换为：Bot 直接回复钉钉' : '已切换为：回复前由我确认');
         render();
       } else if (action === 'approve-draft') {
+        const draftMeta = (ui.snapshot?.drafts || []).find(d => d.id === id);
         const markdown = Object.prototype.hasOwnProperty.call(ui.draftEdits, id) ? ui.draftEdits[id] : undefined;
         const snap = await callWorker('draft.approve', { draftId: id, markdown });
         delete ui.draftEdits[id];
         if (snap) applySnapshot(snap);
-        toast('已发送回复到钉钉');
+        toast(draftMeta && draftMeta.simulated ? '测试消息模拟回发完成（未向真实钉钉发送）' : '已发送回复到钉钉');
         render();
       } else if (action === 'reject-draft') {
         const snap = await callWorker('draft.reject', { draftId: id });

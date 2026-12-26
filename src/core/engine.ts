@@ -28,6 +28,7 @@ import {
 import { defaultExecFile, DwsClient, DwsListenerSupervisor, resolveDwsBinary, resolveOrcaBinary } from '../dws/client.ts';
 import type { ExecFileFn } from '../dws/client.ts';
 import { DwsMediaDownloader } from '../dws/media.ts';
+import { isSelfSentEvent, looksLikeOpenDingTalkId } from '../dws/parser.ts';
 import { MessageDebouncer } from '../pipeline/debouncer.ts';
 import {
   attachDingTalkToolToBot,
@@ -68,7 +69,14 @@ function batchHasImageSignals(batch: MessageBatch): boolean {
 
 function extractTargetId(batch: MessageBatch): string {
   if (batch.scope === 'group') return batch.conversationId;
-  return batch.senderOpenDingtalkId || batch.conversationId;
+  if (batch.senderOpenDingtalkId && looksLikeOpenDingTalkId(batch.senderOpenDingtalkId)) {
+    return batch.senderOpenDingtalkId;
+  }
+  return batch.conversationId || batch.senderUserId || batch.senderOpenDingtalkId;
+}
+
+function isSimulatedTarget(id: string): boolean {
+  return id === 'cid_sim_test' || id === 'dm_sim_test' || id === 'sim_user_001';
 }
 
 export class OneInOneEngine {
@@ -234,14 +242,18 @@ export class OneInOneEngine {
     const resolvedDws = resolveDwsBinary(this.config.dwsPath);
     const orcaCli = resolveOrcaBinary(this.config.orcaCliPath);
     let dwsProfiles = this.env.dwsProfiles;
+    let selfIdentity = this.env.selfIdentity;
     let dwsError: string | undefined;
 
     if (resolvedDws) {
       const health = await this.dwsClient.checkHealth(resolvedDws, this.config.dwsProfile);
       dwsProfiles = health.profiles;
       dwsError = health.ok ? health.error : health.error || 'dws 无法执行';
+      const fetchedSelf = await this.dwsClient.getSelfIdentity(resolvedDws, this.config.dwsProfile);
+      if (fetchedSelf) selfIdentity = fetchedSelf;
     } else {
       dwsProfiles = [];
+      selfIdentity = undefined;
       dwsError = this.config.dwsPath
         ? `未找到指定的 dws 路径: ${this.config.dwsPath}`
         : '未检测到 dws CLI，请先安装并执行 dws auth login';
@@ -279,6 +291,7 @@ export class OneInOneEngine {
       dwsFound: Boolean(resolvedDws),
       dwsResolvedPath: resolvedDws ?? this.config.dwsPath,
       dwsProfiles,
+      ...(selfIdentity ? { selfIdentity } : {}),
       ...(dwsError ? { dwsError } : {}),
       orcaCliResolvedPath: orcaCli,
       bots,
@@ -386,6 +399,12 @@ export class OneInOneEngine {
       await this.addDiagnostic('warn', 'listener', '启动失败：请至少勾选单聊或群聊之一');
       return this.listenerStatus;
     }
+    if (!this.env.selfIdentity) {
+      const self = await this.dwsClient.getSelfIdentity(resolvedDws, this.config.dwsProfile);
+      if (self) {
+        this.env = { ...this.env, selfIdentity: self };
+      }
+    }
     this.supervisor.start({
       dwsPath: resolvedDws,
       profile: this.config.dwsProfile,
@@ -409,6 +428,14 @@ export class OneInOneEngine {
   }
 
   handleIncomingEvent(event: DingTalkImEvent, options?: { immediate?: boolean }): boolean {
+    if (isSelfSentEvent(event, this.env.selfIdentity)) {
+      void this.addDiagnostic(
+        'info',
+        'filter',
+        `已忽略自己发出的消息 (${event.scope === 'direct' ? '单聊' : '群聊'}): ${truncateText(event.content, 50)}`
+      );
+      return false;
+    }
     return this.debouncer.ingest(event, this.config, options);
   }
 
@@ -500,6 +527,7 @@ export class OneInOneEngine {
       scope: batch.scope,
       conversationId: batch.conversationId,
       ...(batch.senderOpenDingtalkId ? { openDingTalkId: batch.senderOpenDingtalkId } : {}),
+      ...(batch.senderUserId ? { senderUserId: batch.senderUserId } : {}),
       targetId,
       senderName: batch.senderName,
       content: truncateText(batch.combinedText, 500),
@@ -571,15 +599,33 @@ export class OneInOneEngine {
       return { ok: false, error: '未找到有效的回复目标，请传入正确的 request_id 或 scope + target_id' };
     }
 
+    const isSimulated = Boolean(matched?.simulated || isSimulatedTarget(targetId));
+
     if (this.config.replyMode === 'auto') {
+      if (isSimulated) {
+        if (matched) {
+          matched.status = 'replied';
+          matched.updatedAt = Date.now();
+          await this.store.saveDeliveries(this.deliveries);
+        }
+        await this.addDiagnostic('info', 'reply', '测试消息模拟回发完成（未向真实钉钉发送）');
+        this.emitState();
+        return { ok: true, status: 'sent', target_id: targetId };
+      }
+
       const dwsPath = resolveDwsBinary(this.config.dwsPath) || this.config.dwsPath || 'dws';
       try {
         await this.dwsClient.sendReply(
           dwsPath,
           this.config.dwsProfile,
           scope === 'group'
-            ? { scope: 'group', conversationId: targetId }
-            : { scope: 'direct', conversationId: matched?.conversationId ?? targetId, senderOpenDingtalkId: targetId },
+            ? { scope: 'group', conversationId: matched?.conversationId || targetId }
+            : {
+                scope: 'direct',
+                conversationId: matched?.conversationId,
+                senderOpenDingtalkId: matched?.openDingTalkId || (looksLikeOpenDingTalkId(targetId) ? targetId : undefined),
+                senderUserId: matched?.senderUserId
+              },
           markdown
         );
         if (matched) {
@@ -602,6 +648,9 @@ export class OneInOneEngine {
     const draft: PendingReplyDraft = {
       id: makeId('draft'),
       ...(matched ? { requestId: matched.id, conversationId: matched.conversationId, senderName: matched.senderName } : {}),
+      ...(matched?.openDingTalkId ? { openDingTalkId: matched.openDingTalkId } : {}),
+      ...(matched?.senderUserId ? { senderUserId: matched.senderUserId } : {}),
+      ...(isSimulated ? { simulated: true } : {}),
       scope,
       targetId,
       botName: this.config.targetBot || 'Orca Bot',
@@ -633,17 +682,39 @@ export class OneInOneEngine {
       throw new Error('回复内容不能为空');
     }
 
+    const isSimulated = Boolean(draft.simulated || isSimulatedTarget(draft.targetId));
+    if (isSimulated) {
+      draft.markdown = text;
+      draft.status = 'sent';
+      delete draft.error;
+      draft.updatedAt = Date.now();
+      if (draft.requestId) {
+        const delivery = this.deliveries.find(d => d.id === draft.requestId);
+        if (delivery) {
+          delivery.status = 'replied';
+          delivery.updatedAt = Date.now();
+          await this.store.saveDeliveries(this.deliveries);
+        }
+      }
+      await this.addDiagnostic('info', 'reply', '测试消息模拟回发完成（未向真实钉钉发送）');
+      await this.store.saveDrafts(this.drafts);
+      await this.updateStatusBar();
+      this.emitState();
+      return draft;
+    }
+
     const dwsPath = resolveDwsBinary(this.config.dwsPath) || this.config.dwsPath || 'dws';
     try {
       await this.dwsClient.sendReply(
         dwsPath,
         this.config.dwsProfile,
         draft.scope === 'group'
-          ? { scope: 'group', conversationId: draft.targetId }
+          ? { scope: 'group', conversationId: draft.conversationId || draft.targetId }
           : {
               scope: 'direct',
-              conversationId: draft.conversationId ?? draft.targetId,
-              senderOpenDingtalkId: draft.targetId
+              conversationId: draft.conversationId,
+              senderOpenDingtalkId: draft.openDingTalkId || (looksLikeOpenDingTalkId(draft.targetId) ? draft.targetId : undefined),
+              senderUserId: draft.senderUserId
             },
         text
       );
