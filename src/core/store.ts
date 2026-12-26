@@ -1,37 +1,57 @@
+import { randomBytes } from 'node:crypto';
 import type {
+  BotChatMode,
   DiagnosticEntry,
-  DigestItem,
+  DingTalkDeliveryRecord,
+  PendingReplyDraft,
   PluginConfig,
-  StorageBackend,
-  TaskItem,
-  TaskKind,
-  TriageMode
+  ReplyMode,
+  StorageBackend
 } from '../types.ts';
 
 export const STORAGE_KEYS = {
-  config: 'oneinone:config',
-  tasks: 'oneinone:tasks',
-  digests: 'oneinone:digests',
-  dedupe: 'oneinone:dedupe',
-  diagnostics: 'oneinone:diagnostics',
-  autoReplyLedger: 'oneinone:auto-reply-ledger'
+  config: 'oneinone:v2:config',
+  deliveries: 'oneinone:v2:deliveries',
+  drafts: 'oneinone:v2:drafts',
+  dedupe: 'oneinone:v2:dedupe',
+  diagnostics: 'oneinone:v2:diagnostics',
+  chatMap: 'oneinone:v2:chat-map',
+  mcpToken: 'oneinone:v2:mcp-token'
 } as const;
 
 export const STORAGE_LIMITS = {
-  maxTasks: 100,
-  maxDigests: 100,
+  maxDeliveries: 50,
+  maxDrafts: 50,
   maxDiagnostics: 50,
   maxDedupeKeys: 2000,
+  maxChatMapEntries: 200,
   maxTextSnippet: 1600
 } as const;
+
+export function toJsonSafe<T>(value: T): T {
+  if (value === undefined) return value;
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+export function isConsentOrCancelError(err: unknown): boolean {
+  if (!err) return false;
+  if (typeof err === 'object') {
+    const code = (err as { code?: unknown }).code;
+    if (code === 'consent_required' || code === 'cancelled') return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return /plugin is not enabled with current consent|consent_required|\bcancelled\b/i.test(msg);
+}
 
 export function redactSecrets(input: string): string {
   if (!input) return '';
   return input
     .replace(/\bBearer\s+[A-Za-z0-9._\-+/=]+/gi, 'Bearer [REDACTED]')
     .replace(/\bsk-[A-Za-z0-9_\-]{12,}/g, 'sk-[REDACTED]')
+    .replace(/\/mcp\/[A-Za-z0-9_-]{12,}/g, '/mcp/[REDACTED]')
     .replace(/\b(api[_-]?key|token|secret|password|authorization)\s*([:=])\s*["']?([^\s"',;}{]{6,})/gi, '$1$2[REDACTED]')
-    .replace(/\/(Users|home)\/[^/\s"']+/g, '/$1/[USER]');
+    .replace(/\/(Users|home)\/[^/\s"']+/g, '/$1/[USER]')
+    .replace(/[A-Za-z]:\\Users\\[^\\\s"']+/g, 'C:\\Users\\[USER]');
 }
 
 export function truncateText(input: string, maxLen: number = STORAGE_LIMITS.maxTextSnippet): string {
@@ -41,117 +61,61 @@ export function truncateText(input: string, maxLen: number = STORAGE_LIMITS.maxT
 
 export function createDefaultConfig(): PluginConfig {
   return {
-    dwsPath: 'dws',
-    dwsProfile: '',
-    orcaCliPath: 'orca',
+    targetBot: '',
+    replyMode: 'confirm',
+    chatMode: 'home',
     listenDirect: true,
     listenGroup: true,
-    debounceSec: 15,
-    maxWaitSec: 60,
-    autoStartListener: false,
-    enableReadOnlyGuardrail: true,
-    triageMode: 'orca-agent',
-    triageOrcaAgent: 'claude',
-    triageOrcaModel: '',
-    triageWorkspaceId: '',
     enableScreenshotDownload: true,
     maxImagesPerBatch: 6,
-    triageBaseUrl: 'https://api.deepseek.com/v1',
-    triageModel: 'deepseek-chat',
-    meContext: [
-      '我是负责研发交付与日常线上保障的工程师/负责人。',
-      '重点关注：数据核查与对账、线上异常/Bug 修复、明确的项目功能开发、以及需要执行的运维或协同操作。',
-      '忽略：闲聊、表情刷屏、与我无关的纯粹“收到/好的”。'
-    ].join('\n'),
+    debounceSec: 8,
+    autoStart: false,
+    dwsPath: '',
+    dwsProfile: '',
+    orcaCliPath: '',
+    mcpPort: 19831,
     ignoreConversations: [],
-    ignoreSenders: [],
-    replyCooldownSec: 60,
-    dailyAutoReplyLimit: 20,
-    routes: {
-      'data-check': {
-        kind: 'data-check',
-        enabled: true,
-        agent: 'claude',
-        workspaceId: '',
-        defaultProjectId: '',
-        defaultRisk: 'L2_CONFIRM_REPLY',
-        extraPrompt: '严格只读核查数据、日志或报表，给出明确口径、差异数据与查询依据；禁止执行任何写入、删除或变更操作。'
-      },
-      'ops-action': {
-        kind: 'ops-action',
-        enabled: true,
-        agent: 'claude',
-        workspaceId: '',
-        defaultProjectId: '',
-        defaultRisk: 'L3_CONFIRM_EXEC',
-        extraPrompt: '先输出清晰的执行计划与回滚方式（优先 --dry-run），未经人工批准不得执行实际变更动作。'
-      },
-      'dev-feature': {
-        kind: 'dev-feature',
-        enabled: true,
-        agent: 'codex',
-        workspaceId: '',
-        defaultProjectId: '',
-        defaultRisk: 'L2_CONFIRM_REPLY',
-        extraPrompt: '在独立 git worktree 分支中完成实现与测试，总结改动文件、验证结果及建议回复；禁止强推主分支。'
-      },
-      'bug-fix': {
-        kind: 'bug-fix',
-        enabled: true,
-        agent: 'claude',
-        workspaceId: '',
-        defaultProjectId: '',
-        defaultRisk: 'L2_CONFIRM_REPLY',
-        extraPrompt: '先复现并定位根因，再在独立 git worktree 中修复并运行相关测试，输出根因、修复说明及验证证据。'
-      }
-    },
-    projectAliases: []
+    ignoreSenders: []
   };
 }
 
-const VALID_TRIAGE_MODES = new Set<TriageMode>(['orca-agent', 'openai-api', 'heuristic']);
+const VALID_REPLY_MODES = new Set<ReplyMode>(['confirm', 'auto']);
+const VALID_CHAT_MODES = new Set<BotChatMode>(['home', 'per-chat']);
 
 export function mergeConfig(base: PluginConfig, patch: Partial<PluginConfig>): PluginConfig {
-  const routes = { ...base.routes };
-  if (patch.routes) {
-    const kinds: TaskKind[] = ['data-check', 'ops-action', 'dev-feature', 'bug-fix'];
-    for (const k of kinds) {
-      if (patch.routes[k]) {
-        routes[k] = { ...base.routes[k], ...patch.routes[k], kind: k };
-      }
-    }
-  }
-  const rawMode = patch.triageMode ?? base.triageMode;
-  const triageMode: TriageMode = VALID_TRIAGE_MODES.has(rawMode) ? rawMode : 'orca-agent';
+  const rawReplyMode = patch.replyMode ?? base.replyMode;
+  const replyMode: ReplyMode = VALID_REPLY_MODES.has(rawReplyMode) ? rawReplyMode : 'confirm';
+  const rawChatMode = patch.chatMode ?? base.chatMode;
+  const chatMode: BotChatMode = VALID_CHAT_MODES.has(rawChatMode) ? rawChatMode : 'home';
+  const rawPort = patch.mcpPort !== undefined ? Number(patch.mcpPort) : base.mcpPort;
+  const mcpPort = Number.isInteger(rawPort) && rawPort >= 0 && rawPort <= 65535 ? rawPort : base.mcpPort;
+  const rawDebounce = patch.debounceSec !== undefined ? Number(patch.debounceSec) : base.debounceSec;
+  const debounceSec = Number.isFinite(rawDebounce) ? Math.max(2, Math.min(120, Math.round(rawDebounce))) : base.debounceSec;
+  const rawMaxImages = patch.maxImagesPerBatch !== undefined ? Number(patch.maxImagesPerBatch) : base.maxImagesPerBatch;
+  const maxImagesPerBatch = Number.isFinite(rawMaxImages) ? Math.max(1, Math.min(12, Math.round(rawMaxImages))) : base.maxImagesPerBatch;
+
   return {
     ...base,
     ...patch,
-    triageMode,
-    triageOrcaAgent: String(patch.triageOrcaAgent ?? base.triageOrcaAgent).trim(),
-    triageOrcaModel: String(patch.triageOrcaModel ?? base.triageOrcaModel).trim(),
-    triageWorkspaceId: String(patch.triageWorkspaceId ?? base.triageWorkspaceId).trim(),
+    targetBot: String(patch.targetBot ?? base.targetBot).trim(),
+    replyMode,
+    chatMode,
+    listenDirect: Boolean(patch.listenDirect ?? base.listenDirect),
+    listenGroup: Boolean(patch.listenGroup ?? base.listenGroup),
     enableScreenshotDownload: Boolean(patch.enableScreenshotDownload ?? base.enableScreenshotDownload),
-    maxImagesPerBatch: Math.max(1, Math.min(12, Number(patch.maxImagesPerBatch ?? base.maxImagesPerBatch) || 6)),
-    debounceSec: Math.max(2, Math.min(120, Number(patch.debounceSec ?? base.debounceSec) || base.debounceSec)),
-    maxWaitSec: Math.max(10, Math.min(300, Number(patch.maxWaitSec ?? base.maxWaitSec) || base.maxWaitSec)),
-    replyCooldownSec: Math.max(0, Math.min(86400, Number(patch.replyCooldownSec ?? base.replyCooldownSec) || 0)),
-    dailyAutoReplyLimit: Math.max(0, Math.min(1000, Number(patch.dailyAutoReplyLimit ?? base.dailyAutoReplyLimit) || 0)),
+    maxImagesPerBatch,
+    debounceSec,
+    autoStart: Boolean(patch.autoStart ?? base.autoStart),
+    dwsPath: String(patch.dwsPath ?? base.dwsPath).trim(),
+    dwsProfile: String(patch.dwsProfile ?? base.dwsProfile).trim(),
+    orcaCliPath: String(patch.orcaCliPath ?? base.orcaCliPath).trim(),
+    mcpPort,
     ignoreConversations: Array.isArray(patch.ignoreConversations)
       ? patch.ignoreConversations.map(s => String(s).trim()).filter(Boolean)
       : base.ignoreConversations,
     ignoreSenders: Array.isArray(patch.ignoreSenders)
       ? patch.ignoreSenders.map(s => String(s).trim()).filter(Boolean)
-      : base.ignoreSenders,
-    projectAliases: Array.isArray(patch.projectAliases)
-      ? patch.projectAliases
-          .filter(a => a && String(a.keyword || '').trim() && String(a.projectId || '').trim())
-          .map(a => ({
-            keyword: String(a.keyword).trim(),
-            projectId: String(a.projectId).trim(),
-            projectName: String(a.projectName || a.projectId).trim()
-          }))
-      : base.projectAliases,
-    routes
+      : base.ignoreSenders
   };
 }
 
@@ -160,31 +124,16 @@ export class MemoryStorageBackend implements StorageBackend {
 
   async get(key: string): Promise<unknown> {
     if (!this.map.has(key)) return null;
-    const raw = this.map.get(key);
-    return structuredClone(raw);
+    return structuredClone(this.map.get(key));
   }
 
   async set(key: string, value: unknown): Promise<void> {
-    this.map.set(key, structuredClone(value));
+    this.map.set(key, structuredClone(toJsonSafe(value)));
   }
 
   async delete(key: string): Promise<void> {
     this.map.delete(key);
   }
-}
-
-export interface AutoReplyLedger {
-  date: string;
-  count: number;
-  lastByConversation: Record<string, number>;
-}
-
-function todayKey(ts: number = Date.now()): string {
-  const d = new Date(ts);
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
 }
 
 export class PluginStore {
@@ -194,49 +143,67 @@ export class PluginStore {
     this.backend = backend;
   }
 
+  private async safeGet(key: string): Promise<unknown> {
+    try {
+      return await this.backend.get(key);
+    } catch (err) {
+      if (isConsentOrCancelError(err)) return null;
+      return null;
+    }
+  }
+
+  private async safeSet(key: string, value: unknown): Promise<void> {
+    try {
+      await this.backend.set(key, toJsonSafe(value));
+    } catch (err) {
+      if (isConsentOrCancelError(err)) return;
+      throw err;
+    }
+  }
+
   async loadConfig(): Promise<PluginConfig> {
-    const raw = await this.backend.get(STORAGE_KEYS.config);
+    const raw = await this.safeGet(STORAGE_KEYS.config);
     const defaults = createDefaultConfig();
     if (!raw || typeof raw !== 'object') return defaults;
     return mergeConfig(defaults, raw as Partial<PluginConfig>);
   }
 
   async saveConfig(config: PluginConfig): Promise<void> {
-    await this.backend.set(STORAGE_KEYS.config, config);
+    await this.safeSet(STORAGE_KEYS.config, config);
   }
 
-  async loadTasks(): Promise<TaskItem[]> {
-    const raw = await this.backend.get(STORAGE_KEYS.tasks);
+  async loadDeliveries(): Promise<DingTalkDeliveryRecord[]> {
+    const raw = await this.safeGet(STORAGE_KEYS.deliveries);
     if (!Array.isArray(raw)) return [];
-    return raw.slice(0, STORAGE_LIMITS.maxTasks) as TaskItem[];
+    return raw.slice(0, STORAGE_LIMITS.maxDeliveries) as DingTalkDeliveryRecord[];
   }
 
-  async saveTasks(tasks: TaskItem[]): Promise<void> {
-    const trimmed = tasks.slice(0, STORAGE_LIMITS.maxTasks).map(t => {
-      const terminal = t.status === 'completed' || t.status === 'rejected' || t.status === 'failed';
-      if (!terminal) return t;
-      return {
-        ...t,
-        sourceText: truncateText(t.sourceText, 600),
-        outputSummary: t.outputSummary ? truncateText(t.outputSummary, 800) : undefined,
-        replyDraft: t.replyDraft ? truncateText(t.replyDraft, 800) : undefined
-      };
-    });
-    await this.backend.set(STORAGE_KEYS.tasks, trimmed);
+  async saveDeliveries(deliveries: DingTalkDeliveryRecord[]): Promise<void> {
+    const trimmed = deliveries.slice(0, STORAGE_LIMITS.maxDeliveries).map(d => ({
+      ...d,
+      content: truncateText(d.content, 600),
+      error: d.error ? truncateText(redactSecrets(d.error), 300) : undefined
+    }));
+    await this.safeSet(STORAGE_KEYS.deliveries, trimmed);
   }
 
-  async loadDigests(): Promise<DigestItem[]> {
-    const raw = await this.backend.get(STORAGE_KEYS.digests);
+  async loadDrafts(): Promise<PendingReplyDraft[]> {
+    const raw = await this.safeGet(STORAGE_KEYS.drafts);
     if (!Array.isArray(raw)) return [];
-    return raw.slice(0, STORAGE_LIMITS.maxDigests) as DigestItem[];
+    return raw.slice(0, STORAGE_LIMITS.maxDrafts) as PendingReplyDraft[];
   }
 
-  async saveDigests(digests: DigestItem[]): Promise<void> {
-    await this.backend.set(STORAGE_KEYS.digests, digests.slice(0, STORAGE_LIMITS.maxDigests));
+  async saveDrafts(drafts: PendingReplyDraft[]): Promise<void> {
+    const trimmed = drafts.slice(0, STORAGE_LIMITS.maxDrafts).map(d => ({
+      ...d,
+      markdown: truncateText(d.markdown, 2000),
+      error: d.error ? truncateText(redactSecrets(d.error), 300) : undefined
+    }));
+    await this.safeSet(STORAGE_KEYS.drafts, trimmed);
   }
 
   async loadDiagnostics(): Promise<DiagnosticEntry[]> {
-    const raw = await this.backend.get(STORAGE_KEYS.diagnostics);
+    const raw = await this.safeGet(STORAGE_KEYS.diagnostics);
     if (!Array.isArray(raw)) return [];
     return raw.slice(0, STORAGE_LIMITS.maxDiagnostics) as DiagnosticEntry[];
   }
@@ -246,37 +213,45 @@ export class PluginStore {
       ...e,
       message: truncateText(redactSecrets(e.message), 500)
     }));
-    await this.backend.set(STORAGE_KEYS.diagnostics, sanitized);
+    await this.safeSet(STORAGE_KEYS.diagnostics, sanitized);
   }
 
   async loadDedupeKeys(): Promise<string[]> {
-    const raw = await this.backend.get(STORAGE_KEYS.dedupe);
+    const raw = await this.safeGet(STORAGE_KEYS.dedupe);
     if (!Array.isArray(raw)) return [];
-    return raw.slice(-STORAGE_LIMITS.maxDedupeKeys).map(String);
+    return raw.filter((k): k is string => typeof k === 'string').slice(-STORAGE_LIMITS.maxDedupeKeys);
   }
 
   async saveDedupeKeys(keys: string[]): Promise<void> {
-    await this.backend.set(STORAGE_KEYS.dedupe, keys.slice(-STORAGE_LIMITS.maxDedupeKeys));
+    await this.safeSet(STORAGE_KEYS.dedupe, keys.slice(-STORAGE_LIMITS.maxDedupeKeys));
   }
 
-  async loadAutoReplyLedger(nowMs: number = Date.now()): Promise<AutoReplyLedger> {
-    const key = todayKey(nowMs);
-    const raw = await this.backend.get(STORAGE_KEYS.autoReplyLedger);
-    if (!raw || typeof raw !== 'object') {
-      return { date: key, count: 0, lastByConversation: {} };
+  async loadChatMap(): Promise<Record<string, string>> {
+    const raw = await this.safeGet(STORAGE_KEYS.chatMap);
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const out: Record<string, string> = {};
+    const entries = Object.entries(raw as Record<string, unknown>).slice(-STORAGE_LIMITS.maxChatMapEntries);
+    for (const [k, v] of entries) {
+      if (typeof k === 'string' && k && typeof v === 'string' && v) {
+        out[k] = v;
+      }
     }
-    const ledger = raw as AutoReplyLedger;
-    if (ledger.date !== key) {
-      return { date: key, count: 0, lastByConversation: ledger.lastByConversation ?? {} };
-    }
-    return {
-      date: key,
-      count: Number(ledger.count) || 0,
-      lastByConversation: ledger.lastByConversation ?? {}
-    };
+    return out;
   }
 
-  async saveAutoReplyLedger(ledger: AutoReplyLedger): Promise<void> {
-    await this.backend.set(STORAGE_KEYS.autoReplyLedger, ledger);
+  async saveChatMap(map: Record<string, string>): Promise<void> {
+    const trimmed: Record<string, string> = {};
+    for (const [k, v] of Object.entries(map).slice(-STORAGE_LIMITS.maxChatMapEntries)) {
+      if (k && v) trimmed[k] = v;
+    }
+    await this.safeSet(STORAGE_KEYS.chatMap, trimmed);
+  }
+
+  async loadOrCreateMcpToken(): Promise<string> {
+    const raw = await this.safeGet(STORAGE_KEYS.mcpToken);
+    if (typeof raw === 'string' && raw.length >= 16) return raw;
+    const token = randomBytes(18).toString('base64url');
+    await this.safeSet(STORAGE_KEYS.mcpToken, token);
+    return token;
   }
 }

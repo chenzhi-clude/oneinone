@@ -100,7 +100,9 @@ for (const key of Object.keys(manifest)) {
 assert(manifest.manifestVersion === 2, 'manifestVersion must be 2');
 assert(typeof manifest.id === 'string' && /^[a-z0-9][a-z0-9-]*$/.test(manifest.id), 'invalid plugin id');
 assert(!String(manifest.id).startsWith('orca-'), 'plugin id must not use reserved orca- prefix');
-assert(typeof manifest.publisher === 'string' && manifest.publisher.length > 0, 'publisher required');
+if (manifest.publisher !== undefined) {
+  assert(typeof manifest.publisher === 'string' && manifest.publisher.length > 0, 'publisher must be a non-empty string when provided');
+}
 assert(typeof manifest.license === 'string' && existsSync(join(ROOT, 'LICENSE')), 'license & LICENSE file required');
 assert(manifest.execution === 'trusted-worker', 'execution must be trusted-worker');
 assert(manifest.pluginApi === 1, 'pluginApi must be 1');
@@ -158,6 +160,8 @@ if (typeof manifest.icon === 'string') {
   assert(!manifest.icon.endsWith('.svg'), 'top-level plugin icon must not be .svg');
 }
 
+const qualifiedId = typeof manifest.publisher === 'string' ? `${manifest.publisher}.${manifest.id}` : String(manifest.id);
+const settingsCount = Array.isArray(contributes.settings) ? contributes.settings.length : 0;
 console.log(
-  `MANIFEST_VALID (id=${manifest.publisher}.${manifest.id}, v${manifest.version}, capabilities=${caps.length}, panels=${panels.length}, hooks=${((contributes.hooks ?? []) as unknown[]).length})`
+  `MANIFEST_VALID (id=${qualifiedId}, v${manifest.version}, capabilities=${caps.length}, panels=${panels.length}, settings=${settingsCount})`
 );

@@ -109,7 +109,8 @@ export class MessageDebouncer {
     const now = Date.now();
     const existing = this.buckets.get(event.conversationId);
     const debounceMs = Math.max(50, config.debounceSec * 1000);
-    const maxWaitMs = Math.max(debounceMs, config.maxWaitSec * 1000);
+    const maxWaitSec = config.maxWaitSec ?? Math.max(config.debounceSec * 3, 30);
+    const maxWaitMs = Math.max(debounceMs, maxWaitSec * 1000);
 
     if (existing) {
       existing.events.push(event);

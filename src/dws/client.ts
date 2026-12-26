@@ -1,4 +1,7 @@
 import { execFile as nodeExecFile, spawn as nodeSpawn } from 'node:child_process';
+import { accessSync, constants, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { delimiter, isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { ChildProcess } from 'node:child_process';
 import type {
@@ -22,7 +25,113 @@ export type ExecFileFn = (
 
 export type SpawnFn = (cmd: string, args: string[]) => ChildProcess;
 
-function defaultExecFile(
+export interface ResolveDwsBinaryOptions {
+  platform?: string;
+  homeDir?: string;
+  envPath?: string;
+  localAppData?: string;
+  isExecutable?: (filePath: string) => boolean;
+}
+
+export function isExecutableFile(filePath: string, platform: string = process.platform): boolean {
+  try {
+    if (!statSync(filePath).isFile()) return false;
+    const mode = platform === 'win32' ? constants.F_OK : constants.X_OK;
+    accessSync(filePath, mode);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function expandHomePath(rawPath: string, homeDir: string = homedir()): string {
+  const trimmed = rawPath.trim();
+  if (trimmed === '~') return homeDir;
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return join(homeDir, trimmed.slice(2));
+  }
+  return trimmed;
+}
+
+function hasPathSeparator(value: string): boolean {
+  return value.includes('/') || value.includes('\\');
+}
+
+function splitEnvPath(envPath: string, platform: string): string[] {
+  const sep = platform === 'win32' ? ';' : delimiter;
+  return envPath
+    .split(sep)
+    .map(part => part.trim())
+    .filter(Boolean);
+}
+
+export function resolveDwsBinary(
+  configuredPath: string = '',
+  options: ResolveDwsBinaryOptions = {}
+): string | null {
+  const platform = options.platform ?? process.platform;
+  const homeDir = options.homeDir ?? homedir();
+  const envPath = options.envPath ?? process.env.PATH ?? '';
+  const localAppData = options.localAppData ?? process.env.LOCALAPPDATA ?? '';
+  const check = options.isExecutable ?? ((p: string) => isExecutableFile(p, platform));
+  const joinPath = platform === 'win32' ? (...parts: string[]) => parts.join('\\').replace(/\\+/g, '\\') : join;
+
+  const extraDirs =
+    platform === 'win32'
+      ? [
+          joinPath(homeDir, '.local', 'bin'),
+          ...(localAppData ? [joinPath(localAppData, 'dws'), joinPath(localAppData, 'Programs', 'dws')] : []),
+          joinPath(homeDir, 'bin')
+        ]
+      : [joinPath(homeDir, '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin'];
+
+  const searchDirs = [...splitEnvPath(envPath, platform), ...extraDirs];
+  const defaultNames = platform === 'win32' ? ['dws.exe', 'dws.cmd', 'dws'] : ['dws'];
+
+  const trimmed = configuredPath.trim();
+  if (trimmed) {
+    const expanded = expandHomePath(trimmed, homeDir);
+    if (isAbsolute(expanded) || /^[A-Za-z]:\\/.test(expanded) || hasPathSeparator(expanded)) {
+      return check(expanded) ? expanded : null;
+    }
+    const candidateNames =
+      platform === 'win32' && !/\.(exe|cmd|bat)$/i.test(expanded)
+        ? [`${expanded}.exe`, `${expanded}.cmd`, expanded]
+        : [expanded];
+    for (const dir of searchDirs) {
+      for (const name of candidateNames) {
+        const candidate = joinPath(dir, name);
+        if (check(candidate)) return candidate;
+      }
+    }
+    return null;
+  }
+
+  for (const dir of searchDirs) {
+    for (const name of defaultNames) {
+      const candidate = joinPath(dir, name);
+      if (check(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+export function resolveOrcaBinary(
+  configuredPath: string = '',
+  env: Record<string, string | undefined> = process.env
+): string {
+  const trimmed = configuredPath.trim();
+  if (trimmed) return expandHomePath(trimmed);
+  const fromEnv = env.ORCA_CLI_COMMAND?.trim();
+  if (fromEnv) return fromEnv;
+  return 'orca';
+}
+
+function needsWindowsShell(cmd: string): boolean {
+  return process.platform === 'win32' && /\.(cmd|bat)$/i.test(cmd);
+}
+
+export function defaultExecFile(
   cmd: string,
   args: string[],
   timeoutMs: number,
@@ -32,7 +141,13 @@ function defaultExecFile(
     nodeExecFile(
       cmd,
       args,
-      { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, ...(cwd ? { cwd } : {}) },
+      {
+        timeout: timeoutMs,
+        maxBuffer: 4 * 1024 * 1024,
+        windowsHide: true,
+        ...(needsWindowsShell(cmd) ? { shell: true } : {}),
+        ...(cwd ? { cwd } : {})
+      },
       (err, stdout, stderr) => {
         if (err) {
           const message = redactSecrets(stderr?.trim() || err.message);
@@ -46,7 +161,11 @@ function defaultExecFile(
 }
 
 function defaultSpawn(cmd: string, args: string[]): ChildProcess {
-  return nodeSpawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  return nodeSpawn(cmd, args, {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+    ...(needsWindowsShell(cmd) ? { shell: true } : {})
+  });
 }
 
 export class DwsClient {
@@ -77,6 +196,50 @@ export class DwsClient {
         .filter(p => Boolean(p.id));
     } catch {
       return [];
+    }
+  }
+
+  async checkHealth(
+    dwsPath: string,
+    profile: string = ''
+  ): Promise<{ ok: boolean; profiles: DwsProfileInfo[]; error?: string }> {
+    const args: string[] = [];
+    if (profile.trim()) args.push('--profile', profile.trim());
+    args.push('profile', 'list', '-f', 'json');
+    try {
+      const { stdout } = await this.execFileFn(dwsPath, args, 8000);
+      const parsed = JSON.parse(stdout) as unknown;
+      const list = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === 'object' && Array.isArray((parsed as { profiles?: unknown[] }).profiles)
+          ? (parsed as { profiles: unknown[] }).profiles
+          : parsed && typeof parsed === 'object' && Array.isArray((parsed as { data?: unknown[] }).data)
+            ? (parsed as { data: unknown[] }).data
+            : [];
+      const profiles = list
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .map(item => {
+          const id = String(item.profile || item.id || item.name || '').trim();
+          const name = String(item.display_name || item.name || item.corp_name || id).trim();
+          return { id, name, isDefault: Boolean(item.default || item.is_default || item.active) };
+        })
+        .filter(p => Boolean(p.id));
+      return { ok: true, profiles };
+    } catch (firstErr) {
+      try {
+        await this.execFileFn(dwsPath, ['--version'], 5000);
+        return {
+          ok: true,
+          profiles: [],
+          error: redactSecrets(firstErr instanceof Error ? firstErr.message : String(firstErr))
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          profiles: [],
+          error: redactSecrets(err instanceof Error ? err.message : String(err))
+        };
+      }
     }
   }
 
@@ -190,13 +353,13 @@ export class DwsListenerSupervisor {
     if (opts.listenDirect) {
       this.startStream('direct');
     } else {
-      this.stopStream('direct');
+      void this.stopStream('direct');
     }
 
     if (opts.listenGroup) {
       this.startStream('group');
     } else {
-      this.stopStream('group');
+      void this.stopStream('group');
     }
 
     this.emitStatus();
@@ -343,6 +506,14 @@ export class DwsListenerSupervisor {
     });
   }
 
+  private terminateProcess(proc: ChildProcess): void {
+    if (process.platform === 'win32') {
+      proc.kill();
+    } else {
+      proc.kill('SIGTERM');
+    }
+  }
+
   private async stopStream(scope: ChatScope): Promise<void> {
     const ms = this.streams[scope];
     this.clearRetryTimer(ms);
@@ -366,7 +537,7 @@ export class DwsListenerSupervisor {
 
       const timer = setTimeout(() => {
         try {
-          proc.kill('SIGTERM');
+          this.terminateProcess(proc);
         } catch {
           // ignore
         }
@@ -379,7 +550,7 @@ export class DwsListenerSupervisor {
       });
 
       try {
-        proc.kill('SIGTERM');
+        this.terminateProcess(proc);
       } catch {
         clearTimeout(timer);
         done();

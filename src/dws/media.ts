@@ -1,33 +1,11 @@
-import { execFile as nodeExecFile } from 'node:child_process';
 import { lstatSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, extname, join, resolve, sep } from 'node:path';
 import type { DownloadedImage, ImageRef, MessageBatch } from '../types.ts';
+import { defaultExecFile } from './client.ts';
 import type { ExecFileFn } from './client.ts';
 import { redactSecrets } from '../core/store.ts';
 import { buildDwsMgetDownloadArgs, buildDwsResourceDownloadArgs, isImageCandidate } from './parser.ts';
-
-function defaultExecFile(
-  cmd: string,
-  args: string[],
-  timeoutMs: number,
-  cwd?: string
-): Promise<{ stdout: string; stderr: string }> {
-  return new Promise((resolveFn, reject) => {
-    nodeExecFile(
-      cmd,
-      args,
-      { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, ...(cwd ? { cwd } : {}) },
-      (err, stdout, stderr) => {
-        if (err) {
-          reject(new Error(redactSecrets(stderr?.trim() || err.message)));
-          return;
-        }
-        resolveFn({ stdout: String(stdout ?? ''), stderr: String(stderr ?? '') });
-      }
-    );
-  });
-}
 
 function sanitizeSegment(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '_').slice(0, 48) || 'img';

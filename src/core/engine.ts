@@ -1,88 +1,123 @@
+import { existsSync } from 'node:fs';
+import { basename } from 'node:path';
 import type {
-  AgentStatusChangedEvent,
-  AgentToolBeforeHookEvent,
   ChatScope,
   DiagnosticEntry,
-  DigestItem,
+  DingTalkDeliveryRecord,
   DingTalkImEvent,
   EngineStateSnapshot,
-  HookResult,
+  EnvironmentStatus,
   ListenerRuntimeStatus,
   MessageBatch,
-  OrcaHostSnapshot,
+  OrcaWorkspaceInfo,
   OrcaWorkerApi,
+  PendingReplyDraft,
   PluginConfig,
-  StorageBackend,
-  TaskItem,
-  TriageTaskSpec
+  StorageBackend
 } from '../types.ts';
-import { createDefaultConfig, mergeConfig, PluginStore, redactSecrets, truncateText } from './store.ts';
-import type { AutoReplyLedger } from './store.ts';
-import { evaluateToolCallGuardrail } from './guardrails.ts';
-import { DwsClient, DwsListenerSupervisor } from '../dws/client.ts';
+import {
+  createDefaultConfig,
+  isConsentOrCancelError,
+  mergeConfig,
+  PluginStore,
+  redactSecrets,
+  STORAGE_LIMITS,
+  toJsonSafe,
+  truncateText
+} from './store.ts';
+import { defaultExecFile, DwsClient, DwsListenerSupervisor, resolveDwsBinary, resolveOrcaBinary } from '../dws/client.ts';
+import type { ExecFileFn } from '../dws/client.ts';
 import { DwsMediaDownloader } from '../dws/media.ts';
 import { MessageDebouncer } from '../pipeline/debouncer.ts';
-import { TriageEngine } from '../pipeline/triage.ts';
-import { OrcaDispatcher } from '../orca/dispatcher.ts';
+import {
+  attachDingTalkToolToBot,
+  deliverBatchToBot,
+  discoverLocalOrcaBots,
+  findBotHomeWorkspace,
+  inspectBotDingTalkTool
+} from '../orca/bot-bridge.ts';
+import { DingTalkMcpServer } from '../mcp/server.ts';
 
 export interface EngineOptions {
   orca: OrcaWorkerApi;
   storage: StorageBackend;
-  getTriageApiKey: () => Promise<string | null>;
-  setTriageApiKey: (value: string | null) => Promise<void>;
   dwsClient?: DwsClient;
   mediaDownloader?: DwsMediaDownloader;
   supervisor?: DwsListenerSupervisor;
-  triageEngine?: TriageEngine;
-  dispatcher?: OrcaDispatcher;
+  mcpServer?: DingTalkMcpServer;
+  execFileFn?: ExecFileFn;
+  botsDir?: string;
+}
+
+function makeId(prefix: string): string {
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function batchHasImageSignals(batch: MessageBatch): boolean {
+  for (const msg of batch.messages) {
+    if (msg.hasImage || (msg.imageRefs && msg.imageRefs.length > 0)) return true;
+    if (msg.quotedMessage && (msg.quotedMessage.hasImage || (msg.quotedMessage.imageRefs?.length ?? 0) > 0)) {
+      return true;
+    }
+    if (msg.forwardMessages?.some(fw => fw.hasImage || (fw.imageRefs?.length ?? 0) > 0)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function extractTargetId(batch: MessageBatch): string {
+  if (batch.scope === 'group') return batch.conversationId;
+  return batch.senderOpenDingtalkId || batch.conversationId;
 }
 
 export class OneInOneEngine {
   private readonly orca: OrcaWorkerApi;
   private readonly store: PluginStore;
-  private readonly getTriageApiKey: () => Promise<string | null>;
-  private readonly setTriageApiKey: (value: string | null) => Promise<void>;
   private readonly dwsClient: DwsClient;
   private readonly mediaDownloader: DwsMediaDownloader;
   private readonly supervisor: DwsListenerSupervisor;
-  private readonly triageEngine: TriageEngine;
-  private readonly dispatcher: OrcaDispatcher;
+  private readonly execFileFn: ExecFileFn;
+  private readonly botsDir?: string;
+  private mcpServer: DingTalkMcpServer | null = null;
+  private readonly injectedMcpServer?: DingTalkMcpServer;
   private debouncer: MessageDebouncer;
 
   private config: PluginConfig = createDefaultConfig();
-  private tasks: TaskItem[] = [];
-  private digests: DigestItem[] = [];
+  private deliveries: DingTalkDeliveryRecord[] = [];
+  private drafts: PendingReplyDraft[] = [];
   private diagnostics: DiagnosticEntry[] = [];
-  private ledger: AutoReplyLedger = { date: '', count: 0, lastByConversation: {} };
-  private hasTriageApiKey = false;
-  private host: OrcaHostSnapshot = {
-    projects: [],
-    workspaces: [],
-    installedAgents: [],
-    bots: [],
+  private chatMap: Record<string, string> = {};
+  private mcpToken = '';
+  private initialized = false;
+  private disposed = false;
+
+  private env: EnvironmentStatus = {
+    dwsFound: false,
+    dwsResolvedPath: '',
     dwsProfiles: [],
-    refreshedAt: 0
+    orcaCliResolvedPath: resolveOrcaBinary(''),
+    bots: [],
+    botToolState: 'unknown',
+    mcpUrl: '',
+    mcpRunning: false,
+    checkedAt: 0
   };
+
   private listenerStatus: ListenerRuntimeStatus = {
     running: false,
     direct: { state: 'stopped', retriesUsed: 0 },
     group: { state: 'stopped', retriesUsed: 0 }
   };
 
-  // Synchronous lookup maps for <1ms agent.tool.before hooks
-  private readonly terminalTaskMap = new Map<string, string>();
-  private readonly taskBatchMap = new Map<string, MessageBatch>();
-  private initialized = false;
-
   constructor(options: EngineOptions) {
     this.orca = options.orca;
     this.store = new PluginStore(options.storage);
-    this.getTriageApiKey = options.getTriageApiKey;
-    this.setTriageApiKey = options.setTriageApiKey;
-    this.dwsClient = options.dwsClient ?? new DwsClient();
-    this.mediaDownloader = options.mediaDownloader ?? new DwsMediaDownloader();
-    this.triageEngine = options.triageEngine ?? new TriageEngine();
-    this.dispatcher = options.dispatcher ?? new OrcaDispatcher(options.orca, this.dwsClient);
+    this.execFileFn = options.execFileFn ?? defaultExecFile;
+    this.botsDir = options.botsDir;
+    this.dwsClient = options.dwsClient ?? new DwsClient(this.execFileFn);
+    this.mediaDownloader = options.mediaDownloader ?? new DwsMediaDownloader({ execFileFn: this.execFileFn });
+    this.injectedMcpServer = options.mcpServer;
     this.supervisor =
       options.supervisor ??
       new DwsListenerSupervisor({
@@ -101,7 +136,7 @@ export class OneInOneEngine {
         void this.handleBatch(batch);
       },
       onFiltered: (ev, reason) => {
-        void this.addDiagnostic('info', 'debounce', `${reason}: [${ev.senderName}] ${truncateText(ev.content, 60)}`);
+        void this.addDiagnostic('info', 'filter', `${reason}: [${ev.senderName}] ${truncateText(ev.content, 50)}`);
       }
     });
   }
@@ -112,11 +147,12 @@ export class OneInOneEngine {
     if (settingsOverrides) {
       this.config = mergeConfig(this.config, settingsOverrides);
     }
-    this.tasks = await this.store.loadTasks();
-    this.digests = await this.store.loadDigests();
+    this.deliveries = await this.store.loadDeliveries();
+    this.drafts = await this.store.loadDrafts();
     this.diagnostics = await this.store.loadDiagnostics();
-    this.ledger = await this.store.loadAutoReplyLedger();
+    this.chatMap = await this.store.loadChatMap();
     const dedupeKeys = await this.store.loadDedupeKeys();
+    this.mcpToken = await this.store.loadOrCreateMcpToken();
 
     this.debouncer = new MessageDebouncer(
       {
@@ -124,128 +160,244 @@ export class OneInOneEngine {
           void this.handleBatch(batch);
         },
         onFiltered: (ev, reason) => {
-          void this.addDiagnostic('info', 'debounce', `${reason}: [${ev.senderName}] ${truncateText(ev.content, 60)}`);
+          void this.addDiagnostic('info', 'filter', `${reason}: [${ev.senderName}] ${truncateText(ev.content, 50)}`);
         }
       },
       dedupeKeys
     );
 
-    // Rebuild terminal -> task map for active tasks
-    for (const t of this.tasks) {
-      if (t.orcaTerminalId && (t.status === 'dispatched' || t.status === 'blocked')) {
-        this.terminalTaskMap.set(t.orcaTerminalId, t.id);
+    await this.ensureMcpServer();
+    this.initialized = true;
+    void this.mediaDownloader.cleanupExpired();
+    await this.updateStatusBar();
+    this.emitState();
+  }
+
+  async bootstrapBackground(): Promise<void> {
+    if (this.disposed) return;
+    await this.refreshEnvironment();
+    if (this.disposed) return;
+
+    // Auto-heal stale loopback MCP URL (e.g., port changed after EADDRINUSE)
+    if (this.config.targetBot && this.env.mcpRunning && this.env.botToolState === 'stale_url') {
+      try {
+        await attachDingTalkToolToBot(
+          this.env.orcaCliResolvedPath,
+          this.config.targetBot,
+          this.env.mcpUrl,
+          this.execFileFn
+        );
+        await this.addDiagnostic('info', 'bot', `已自动更新 Bot「${this.config.targetBot}」的 dingtalk MCP 地址`);
+        await this.refreshEnvironment();
+      } catch (err) {
+        await this.addDiagnostic('warn', 'bot', `自动更新 dingtalk MCP 失败: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
 
-    const key = await this.getTriageApiKey();
-    this.hasTriageApiKey = Boolean(key && key.trim());
-
-    this.initialized = true;
-    void this.mediaDownloader.cleanupExpired();
-    await this.refreshHostDiscovery();
-    await this.updateStatusBar();
-
-    if (this.config.autoStartListener) {
-      this.startListeners();
+    if (this.config.autoStart && this.config.targetBot && this.env.dwsFound && !this.listenerStatus.running) {
+      await this.startListeners();
     }
   }
 
   async shutdown(): Promise<void> {
+    this.disposed = true;
     this.debouncer.dispose();
-    await this.supervisor.stop();
-    await this.store.saveDedupeKeys(this.debouncer.getDedupeKeys());
-    await this.store.saveTasks(this.tasks);
-    await this.store.saveDigests(this.digests);
-    await this.store.saveDiagnostics(this.diagnostics);
+    await this.supervisor.stop().catch(() => undefined);
+    if (this.mcpServer && !this.injectedMcpServer) {
+      await this.mcpServer.stop().catch(() => undefined);
+    }
+    this.mcpServer = null;
+    // Intentionally ZERO orca.host.call(...) calls in shutdown so disabling/reloading never triggers consent errors.
+  }
+
+  getMcpUrl(): string {
+    return this.mcpServer?.getUrl() ?? '';
   }
 
   getSnapshot(): EngineStateSnapshot {
-    const pendingApproval = this.tasks.filter(
-      t => t.status === 'awaiting_exec_approval' || t.status === 'awaiting_reply_approval'
-    ).length;
-    const active = this.tasks.filter(t => t.status === 'dispatched' || t.status === 'blocked').length;
-    const finished = this.tasks.filter(
-      t => t.status === 'completed' || t.status === 'rejected' || t.status === 'failed'
-    ).length;
-    const guardrailBlocks = this.tasks.reduce((sum, t) => sum + t.guardrailDenials.length, 0);
-
+    const pendingDrafts = this.drafts.filter(d => d.status === 'pending').length;
     return {
       config: this.config,
-      hasTriageApiKey: this.hasTriageApiKey,
+      env: this.env,
       listener: this.listenerStatus,
-      tasks: this.tasks,
-      digests: this.digests,
+      deliveries: this.deliveries,
+      drafts: this.drafts,
       diagnostics: this.diagnostics,
-      host: this.host,
-      dailyAutoReplyCount: this.ledger.count,
       counts: {
-        total: this.tasks.length,
-        pendingApproval,
-        active,
-        finished,
-        guardrailBlocks
+        pendingDrafts,
+        deliveries: this.deliveries.length
       }
     };
   }
 
-  async refreshHostDiscovery(): Promise<OrcaHostSnapshot> {
-    this.host = await this.dispatcher.discoverHostState(this.config);
+  async refreshEnvironment(): Promise<EnvironmentStatus> {
+    const resolvedDws = resolveDwsBinary(this.config.dwsPath);
+    const orcaCli = resolveOrcaBinary(this.config.orcaCliPath);
+    let dwsProfiles = this.env.dwsProfiles;
+    let dwsError: string | undefined;
+
+    if (resolvedDws) {
+      const health = await this.dwsClient.checkHealth(resolvedDws, this.config.dwsProfile);
+      dwsProfiles = health.profiles;
+      dwsError = health.ok ? health.error : health.error || 'dws 无法执行';
+    } else {
+      dwsProfiles = [];
+      dwsError = this.config.dwsPath
+        ? `未找到指定的 dws 路径: ${this.config.dwsPath}`
+        : '未检测到 dws CLI，请先安装并执行 dws auth login';
+    }
+
+    const bots = await discoverLocalOrcaBots({
+      botsDir: this.botsDir,
+      orcaCliPath: orcaCli,
+      execFileFn: this.execFileFn
+    });
+
+    const mcpUrl = this.mcpServer?.getUrl() ?? '';
+    const mcpRunning = Boolean(this.mcpServer?.isRunning());
+    let botToolState: EnvironmentStatus['botToolState'] = 'not_attached';
+    let botToolError: string | undefined;
+
+    if (!this.config.targetBot) {
+      botToolState = 'not_attached';
+    } else {
+      const inspected = await inspectBotDingTalkTool(orcaCli, this.config.targetBot, mcpUrl, this.execFileFn);
+      botToolState = inspected.state;
+      botToolError = inspected.error;
+    }
+
+    let botWorkspaceId: string | undefined;
+    if (this.config.targetBot) {
+      const targetMeta = bots.find(b => b.name.toLowerCase() === this.config.targetBot.toLowerCase());
+      if (targetMeta) {
+        const workspaces = await this.safeListWorkspaces();
+        botWorkspaceId = findBotHomeWorkspace(workspaces, targetMeta.dirName)?.id;
+      }
+    }
+
+    this.env = {
+      dwsFound: Boolean(resolvedDws),
+      dwsResolvedPath: resolvedDws ?? this.config.dwsPath,
+      dwsProfiles,
+      ...(dwsError ? { dwsError } : {}),
+      orcaCliResolvedPath: orcaCli,
+      bots,
+      botToolState,
+      ...(botToolError ? { botToolError } : {}),
+      mcpUrl,
+      mcpRunning,
+      ...(botWorkspaceId ? { botWorkspaceId } : {}),
+      checkedAt: Date.now()
+    };
+
+    await this.updateStatusBar();
     this.emitState();
-    return this.host;
+    return this.env;
   }
 
-  async updateConfig(patch: Partial<PluginConfig>, apiKeyPatch?: string | null): Promise<EngineStateSnapshot> {
+  async bindBot(botName: string): Promise<EngineStateSnapshot> {
+    const trimmed = String(botName || '').trim();
+    if (!trimmed) {
+      throw new Error('请选择要接入的 Orca Bot');
+    }
+    this.config = mergeConfig(this.config, { targetBot: trimmed });
+    await this.store.saveConfig(this.config);
+    await this.syncHostSetting('targetBot', trimmed);
+
+    const mcpUrl = await this.ensureMcpServer();
+    const orcaCli = resolveOrcaBinary(this.config.orcaCliPath);
+    const result = await attachDingTalkToolToBot(orcaCli, trimmed, mcpUrl, this.execFileFn);
+    await this.addDiagnostic(
+      'info',
+      'bot',
+      result.replaced
+        ? `已更新并挂载 dingtalk MCP 工具到 Bot「${trimmed}」`
+        : `已挂载 dingtalk MCP 工具到 Bot「${trimmed}」`
+    );
+    await this.refreshEnvironment();
+    return this.getSnapshot();
+  }
+
+  async openBoundBot(): Promise<boolean> {
+    if (!this.config.targetBot) {
+      throw new Error('请先选择一个 Orca Bot');
+    }
+    let workspaceId = this.env.botWorkspaceId;
+    if (!workspaceId) {
+      await this.refreshEnvironment();
+      workspaceId = this.env.botWorkspaceId;
+    }
+    if (!workspaceId || !this.orca.host.has('workspace.open')) {
+      return false;
+    }
+    try {
+      await this.orca.host.call('workspace.open', { workspaceId });
+      return true;
+    } catch (err) {
+      if (isConsentOrCancelError(err)) return false;
+      throw err;
+    }
+  }
+
+  async updateConfig(patch: Partial<PluginConfig>): Promise<EngineStateSnapshot> {
     const prev = this.config;
     this.config = mergeConfig(this.config, patch);
     await this.store.saveConfig(this.config);
 
-    if (apiKeyPatch !== undefined) {
-      await this.setTriageApiKey(apiKeyPatch && apiKeyPatch.trim() ? apiKeyPatch.trim() : null);
-      this.hasTriageApiKey = Boolean(apiKeyPatch && apiKeyPatch.trim());
+    if (patch.targetBot !== undefined && patch.targetBot !== prev.targetBot) {
+      await this.syncHostSetting('targetBot', this.config.targetBot);
+    }
+    if (patch.replyMode !== undefined && patch.replyMode !== prev.replyMode) {
+      await this.syncHostSetting('replyMode', this.config.replyMode);
+    }
+    if (patch.autoStart !== undefined && patch.autoStart !== prev.autoStart) {
+      await this.syncHostSetting('autoStart', this.config.autoStart);
     }
 
     if (
-      prev.triageOrcaAgent !== this.config.triageOrcaAgent ||
-      prev.triageOrcaModel !== this.config.triageOrcaModel ||
-      prev.triageWorkspaceId !== this.config.triageWorkspaceId
+      this.listenerStatus.running &&
+      (prev.listenDirect !== this.config.listenDirect ||
+        prev.listenGroup !== this.config.listenGroup ||
+        prev.dwsPath !== this.config.dwsPath ||
+        prev.dwsProfile !== this.config.dwsProfile)
     ) {
-      this.triageEngine.resetOrcaSession();
-    }
-
-    const listenerChanged =
-      prev.dwsPath !== this.config.dwsPath ||
-      prev.dwsProfile !== this.config.dwsProfile ||
-      prev.listenDirect !== this.config.listenDirect ||
-      prev.listenGroup !== this.config.listenGroup;
-
-    if (this.listenerStatus.running && listenerChanged) {
       await this.supervisor.stop();
-      this.startListeners();
+      await this.startListeners();
+    } else if (prev.targetBot !== this.config.targetBot || prev.dwsPath !== this.config.dwsPath || prev.orcaCliPath !== this.config.orcaCliPath) {
+      await this.refreshEnvironment();
+    } else {
+      await this.updateStatusBar();
+      this.emitState();
     }
-
-    await this.addDiagnostic('info', 'system', '配置已保存');
-    this.emitState();
     return this.getSnapshot();
   }
 
-  startListeners(): ListenerRuntimeStatus {
+  async startListeners(): Promise<ListenerRuntimeStatus> {
+    if (!this.config.targetBot) {
+      await this.addDiagnostic('warn', 'listener', '启动失败：请先在第 2 步选择并接入一个 Orca Bot');
+      return this.listenerStatus;
+    }
+    const resolvedDws = resolveDwsBinary(this.config.dwsPath);
+    if (!resolvedDws) {
+      await this.addDiagnostic('error', 'listener', '启动失败：未检测到 dws CLI，请先安装并登录 dws');
+      return this.listenerStatus;
+    }
+    if (!this.config.listenDirect && !this.config.listenGroup) {
+      await this.addDiagnostic('warn', 'listener', '启动失败：请至少勾选单聊或群聊之一');
+      return this.listenerStatus;
+    }
     this.supervisor.start({
-      dwsPath: this.config.dwsPath,
+      dwsPath: resolvedDws,
       profile: this.config.dwsProfile,
       listenDirect: this.config.listenDirect,
       listenGroup: this.config.listenGroup
     });
-    this.listenerStatus = this.supervisor.getStatus();
-    void this.updateStatusBar();
-    this.emitState();
     return this.listenerStatus;
   }
 
   async stopListeners(): Promise<ListenerRuntimeStatus> {
     await this.supervisor.stop();
-    this.listenerStatus = this.supervisor.getStatus();
-    await this.updateStatusBar();
-    this.emitState();
+    await this.store.saveDedupeKeys(this.debouncer.getDedupeKeys());
     return this.listenerStatus;
   }
 
@@ -253,515 +405,438 @@ export class OneInOneEngine {
     if (this.listenerStatus.running) {
       return await this.stopListeners();
     }
-    return this.startListeners();
+    return await this.startListeners();
   }
 
   handleIncomingEvent(event: DingTalkImEvent, options?: { immediate?: boolean }): boolean {
-    const accepted = this.debouncer.ingest(event, this.config, options);
-    void this.store.saveDedupeKeys(this.debouncer.getDedupeKeys());
-    return accepted;
+    return this.debouncer.ingest(event, this.config, options);
   }
 
-  async simulateIncomingMessage(input: {
-    scope: ChatScope;
-    conversationId?: string;
+  async simulateToBot(input?: {
+    scope?: ChatScope;
     senderName?: string;
-    senderOpenDingtalkId?: string;
-    text: string;
+    text?: string;
     imagePaths?: string[];
-  }): Promise<TaskItem[]> {
-    const text = input.text.trim();
-    if (!text) return [];
+  }): Promise<DingTalkDeliveryRecord | null> {
+    if (!this.config.targetBot) {
+      throw new Error('请先在第 2 步选择一个 Orca Bot');
+    }
     const now = Date.now();
-    const convId = input.conversationId?.trim() || (input.scope === 'group' ? 'sim_group_ops' : 'sim_dm_owner');
-    const event: DingTalkImEvent = {
-      eventId: `sim_${now}_${Math.random().toString(36).slice(2, 7)}`,
-      scope: input.scope,
-      conversationId: convId,
-      senderName: input.senderName?.trim() || '模拟同事',
-      senderOpenDingtalkId: input.senderOpenDingtalkId?.trim() || 'sim_open_user_01',
+    const scope: ChatScope = input?.scope === 'direct' ? 'direct' : 'group';
+    const content = (input?.text || '这是一条来自 oneinone 的测试消息：请回复“已收到钉钉桥接测试”。').trim();
+    const images = (input?.imagePaths ?? [])
+      .filter(Boolean)
+      .map(p => ({ localPath: p, messageId: `sim_msg_${now}`, source: 'direct' as const, fileName: basename(p) }));
+
+    const ev: DingTalkImEvent = {
+      eventId: `sim_${now}_${Math.random().toString(36).slice(2, 6)}`,
+      scope,
+      conversationId: scope === 'group' ? 'cid_sim_test' : 'dm_sim_test',
+      senderName: input?.senderName || '测试同事',
+      senderOpenDingtalkId: 'sim_user_001',
       messageId: `sim_msg_${now}`,
-      content: text,
-      timestamp: now
+      content,
+      timestamp: now,
+      hasImage: images.length > 0
     };
-    const images = (input.imagePaths ?? []).map(p => ({
-      localPath: p,
-      messageId: event.messageId,
-      source: 'direct' as const
-    }));
+
     const batch: MessageBatch = {
-      batchId: `sim_batch_${now}`,
-      scope: event.scope,
-      conversationId: event.conversationId,
-      senderName: event.senderName,
-      senderOpenDingtalkId: event.senderOpenDingtalkId,
-      anchorMessageId: event.messageId,
-      messages: [event],
-      combinedText: `[${event.senderName}] ${event.content}`,
+      batchId: makeId('sim_batch'),
+      scope,
+      conversationId: ev.conversationId,
+      senderName: ev.senderName,
+      senderOpenDingtalkId: ev.senderOpenDingtalkId,
+      anchorMessageId: ev.messageId,
+      messages: [ev],
+      combinedText: `[${ev.senderName}] ${ev.content}`,
       contextMessages: [],
       images,
       imageErrors: [],
       startedAt: now,
       flushedAt: now
     };
-    return await this.processBatch(batch, true);
+
+    return await this.handleBatch(batch, { simulated: true });
   }
 
-  private async handleBatch(batch: MessageBatch): Promise<void> {
-    if (batch.scope === 'group') {
-      batch.contextMessages = await this.dwsClient.fetchRecentMessages(
-        this.config.dwsPath,
-        this.config.dwsProfile,
-        batch.conversationId,
-        6
-      );
-    }
-
-    const hasMedia = batch.messages.some(m => m.hasImage || (m.imageRefs && m.imageRefs.length > 0));
-    if (this.config.enableScreenshotDownload && hasMedia) {
-      const result = await this.mediaDownloader.downloadBatchImages(batch, {
-        dwsPath: this.config.dwsPath,
-        profile: this.config.dwsProfile,
-        maxImages: this.config.maxImagesPerBatch
-      });
-      batch.images = result.images;
-      batch.imageErrors = result.errors;
-      if (result.images.length > 0) {
-        await this.addDiagnostic('info', 'dws', `已自动下载 ${result.images.length} 张钉钉截图供 Agent 查看`);
-      }
-      if (result.errors.length > 0) {
-        await this.addDiagnostic('warn', 'dws', `部分截图下载失败: ${result.errors.join('；')}`);
-      }
-      void this.mediaDownloader.cleanupExpired();
-    }
-
-    await this.processBatch(batch, false);
-  }
-
-  private resolveTriageWorkspacePath(): string | undefined {
-    if (this.config.triageWorkspaceId) {
-      const hit = this.host.workspaces.find(w => w.id === this.config.triageWorkspaceId);
-      if (hit?.path) return hit.path;
-    }
-    const localWs = this.host.workspaces.find(w => !w.hostId || w.hostId === 'local');
-    return localWs?.path || undefined;
-  }
-
-  private async processBatch(batch: MessageBatch, simulated: boolean): Promise<TaskItem[]> {
-    const apiKey = simulated ? null : await this.getTriageApiKey();
-    const defaultAgent = this.host.installedAgents.find(a => a.isDefault)?.id || 'claude';
-    const decision = await this.triageEngine.triage(
-      batch,
-      this.config,
-      apiKey,
-      this.host.projects,
-      {
-        triageWorkspacePath: this.resolveTriageWorkspacePath(),
-        defaultAgent,
-        forceHeuristic: simulated,
-        onWarn: warnMsg => void this.addDiagnostic('warn', 'triage', warnMsg)
-      }
-    );
-
-    if (decision.action === 'ignore') {
-      await this.addDiagnostic('info', 'triage', `已忽略: ${decision.reason} (${truncateText(batch.combinedText, 60)})`);
-      return [];
-    }
-
-    if (decision.action === 'digest') {
-      const item: DigestItem = {
-        id: `dig_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        scope: batch.scope,
-        conversationId: batch.conversationId,
-        senderName: batch.senderName,
-        note: decision.digestNote || decision.reason,
-        sourceText: truncateText(batch.combinedText, 400),
-        timestamp: Date.now()
-      };
-      this.digests.unshift(item);
-      this.digests = this.digests.slice(0, 100);
-      await this.store.saveDigests(this.digests);
-      await this.addDiagnostic('info', 'triage', `已记入摘要: ${truncateText(item.note, 60)}`);
-      this.emitState();
-      return [];
-    }
-
-    const created: TaskItem[] = [];
-    for (const spec of decision.tasks) {
-      const task = await this.createAndMaybeDispatch(spec, batch, decision.engine, simulated);
-      if (task) created.push(task);
-    }
-    await this.persistAndEmit();
-    return created;
-  }
-
-  private async createAndMaybeDispatch(
-    spec: TriageTaskSpec,
+  async handleBatch(
     batch: MessageBatch,
-    triageEngine: 'orca-agent' | 'llm' | 'heuristic',
-    simulated: boolean
-  ): Promise<TaskItem | null> {
-    const route = this.config.routes[spec.kind];
-    if (route && !route.enabled) {
-      await this.addDiagnostic('info', 'dispatch', `路由 ${spec.kind} 已关闭，跳过任务「${spec.title}」`);
+    options?: { simulated?: boolean }
+  ): Promise<DingTalkDeliveryRecord | null> {
+    if (!this.config.targetBot) {
+      await this.addDiagnostic('warn', 'bridge', `收到钉钉消息但尚未绑定 Orca Bot，已跳过: ${truncateText(batch.combinedText, 60)}`);
       return null;
     }
 
+    // Download attached screenshots when enabled (and not pre-populated by tests/simulation)
+    if (
+      this.config.enableScreenshotDownload &&
+      batch.images.length === 0 &&
+      batchHasImageSignals(batch)
+    ) {
+      const resolvedDws = resolveDwsBinary(this.config.dwsPath) || this.config.dwsPath || 'dws';
+      const dl = await this.mediaDownloader.downloadBatchImages(batch, {
+        dwsPath: resolvedDws,
+        profile: this.config.dwsProfile,
+        maxImages: this.config.maxImagesPerBatch
+      });
+      batch.images = dl.images;
+      batch.imageErrors = dl.errors;
+      void this.mediaDownloader.cleanupExpired();
+      if (dl.images.length > 0) {
+        await this.addDiagnostic('info', 'media', `已自动下载 ${dl.images.length} 张钉钉截图`);
+      }
+      if (dl.errors.length > 0) {
+        await this.addDiagnostic('warn', 'media', `截图下载异常: ${dl.errors.join(' | ')}`);
+      }
+    }
+
+    const requestId = makeId('dt');
+    const targetId = extractTargetId(batch);
     const now = Date.now();
-    const task: TaskItem = {
-      id: `task_${now}_${Math.random().toString(36).slice(2, 6)}`,
+    const record: DingTalkDeliveryRecord = {
+      id: requestId,
       batchId: batch.batchId,
       scope: batch.scope,
       conversationId: batch.conversationId,
+      openDingTalkId: batch.senderOpenDingtalkId || undefined,
+      targetId,
       senderName: batch.senderName,
-      senderOpenDingtalkId: batch.senderOpenDingtalkId,
-      anchorMessageId: batch.anchorMessageId,
-      sourceText: batch.combinedText,
-      kind: spec.kind,
-      title: spec.title,
-      summary: spec.summary,
-      projectHint: spec.projectHint,
-      riskLevel: spec.riskLevel,
-      status: spec.riskLevel === 'L3_CONFIRM_EXEC' ? 'awaiting_exec_approval' : 'dispatched',
-      execApproved: spec.riskLevel !== 'L3_CONFIRM_EXEC',
-      ...(spec.executionPlan ? { executionPlan: spec.executionPlan } : {}),
-      imagePaths: (batch.images ?? []).map(i => i.localPath),
-      guardrailDenials: [],
-      triageEngine,
-      simulated,
+      content: truncateText(batch.combinedText, 500),
+      imagePaths: batch.images.map(i => i.localPath),
+      targetBot: this.config.targetBot,
+      status: 'delivered',
+      ...(options?.simulated ? { simulated: true } : {}),
       createdAt: now,
       updatedAt: now
     };
 
-    this.tasks.unshift(task);
-    this.taskBatchMap.set(task.id, batch);
+    const orcaCli = resolveOrcaBinary(this.config.orcaCliPath);
+    const existingChatId = this.config.chatMode === 'per-chat' ? this.chatMap[batch.conversationId] : undefined;
 
-    if (task.status === 'awaiting_exec_approval') {
-      await this.addDiagnostic('warn', 'dispatch', `高危操作挂起待审批 (L3): ${task.title}`);
-      await this.notify(`oneinone 待批准执行`, `[${task.kind}] ${task.title}`);
-      return task;
-    }
-
-    await this.executeDispatch(task, batch);
-    return task;
-  }
-
-  private async executeDispatch(task: TaskItem, batch: MessageBatch | null): Promise<void> {
     try {
-      const dispatched = await this.dispatcher.dispatchTask(task, batch, this.config, this.host);
-      task.orcaProjectId = dispatched.orcaProjectId;
-      task.orcaWorkspaceId = dispatched.orcaWorkspaceId;
-      task.orcaTerminalId = dispatched.orcaTerminalId;
-      task.orcaAgent = dispatched.orcaAgent;
-      task.status = 'dispatched';
-      task.updatedAt = Date.now();
-      if (task.orcaTerminalId) {
-        this.terminalTaskMap.set(task.orcaTerminalId, task.id);
+      const res = await deliverBatchToBot({
+        orcaCliPath: orcaCli,
+        targetBot: this.config.targetBot,
+        batch,
+        requestId,
+        replyMode: this.config.replyMode,
+        chatMode: this.config.chatMode,
+        existingChatId,
+        execFileFn: this.execFileFn
+      });
+      if (this.config.chatMode === 'per-chat' && res.chatId) {
+        this.chatMap[batch.conversationId] = res.chatId;
+        record.botChatId = res.chatId;
+        await this.store.saveChatMap(this.chatMap);
       }
-
-      if (task.simulated && dispatched.simulatedReply) {
-        task.outputSummary = dispatched.simulatedOutput;
-        task.replyDraft = dispatched.simulatedReply;
-        await this.finishTaskOutput(task);
-      } else {
-        await this.addDiagnostic('info', 'dispatch', `已派发给 Orca (${dispatched.orcaAgent}): ${task.title}`);
-      }
+      await this.addDiagnostic(
+        'info',
+        'bridge',
+        `已转交 Bot「${this.config.targetBot}」: [${batch.senderName}] ${truncateText(batch.combinedText, 50)}${batch.images.length ? ` (截图 ${batch.images.length} 张)` : ''}`
+      );
     } catch (err) {
-      task.status = 'failed';
-      task.error = redactSecrets(err instanceof Error ? err.message : String(err));
-      task.updatedAt = Date.now();
-      await this.addDiagnostic('error', 'dispatch', `派发失败「${task.title}」: ${task.error}`);
+      const msg = redactSecrets(err instanceof Error ? err.message : String(err));
+      record.status = 'failed';
+      record.error = msg;
+      await this.addDiagnostic('error', 'bridge', `转交 Bot 失败: ${msg}`);
     }
+
+    this.deliveries = [record, ...this.deliveries].slice(0, STORAGE_LIMITS.maxDeliveries);
+    await this.store.saveDeliveries(this.deliveries);
+    await this.store.saveDedupeKeys(this.debouncer.getDedupeKeys());
+    await this.updateStatusBar();
+    this.emitState();
+    return record;
   }
 
-  // Synchronous fail-fast hook for Orca's agent.tool.before (NO await before returning deny!)
-  handleToolBeforeHook(event: AgentToolBeforeHookEvent): HookResult | undefined {
-    const termId = event.terminalId;
-    if (!termId) return undefined;
-    const taskId = this.terminalTaskMap.get(termId);
-    if (!taskId) return undefined;
-    const task = this.tasks.find(t => t.id === taskId);
-    if (!task) return undefined;
-
-    const check = evaluateToolCallGuardrail(
-      {
-        taskKind: task.kind,
-        riskLevel: task.riskLevel,
-        execApproved: task.execApproved,
-        enableReadOnlyGuardrail: this.config.enableReadOnlyGuardrail
-      },
-      event.tool,
-      event.input
-    );
-
-    if (!check.allow) {
-      const reason = check.reason || 'oneinone 安全护栏拦截了该工具调用';
-      task.guardrailDenials.push(`${event.tool}: ${reason}`);
-      task.updatedAt = Date.now();
-      void this.addDiagnostic('warn', 'guardrail', `已拦截 [${task.kind}] ${task.title} -> ${event.tool}`);
-      void this.persistAndEmit();
-      return { deny: reason };
+  async handleMcpReply(input: {
+    request_id?: string;
+    scope?: ChatScope;
+    target_id?: string;
+    markdown: string;
+  }): Promise<{ ok: boolean; status?: string; draft_id?: string; target_id?: string; error?: string }> {
+    const markdown = String(input.markdown ?? '').trim();
+    if (!markdown) {
+      return { ok: false, error: 'markdown 不能为空' };
     }
 
-    return undefined;
-  }
+    const matched = input.request_id
+      ? this.deliveries.find(d => d.id === input.request_id)
+      : undefined;
 
-  async handleAgentStatusChanged(event: AgentStatusChangedEvent): Promise<void> {
-    if (!event.terminalId) return;
-    const taskId = this.terminalTaskMap.get(event.terminalId);
-    if (!taskId) return;
-    const task = this.tasks.find(t => t.id === taskId);
-    if (!task) return;
-    if (task.status === 'completed' || task.status === 'rejected' || task.status === 'failed') return;
-
-    if (event.state === 'blocked' || event.state === 'waiting') {
-      task.status = 'blocked';
-      task.updatedAt = Date.now();
-      await this.notify('oneinone Agent 需要你处理', `${task.title} 当前处于等待确认状态`);
-      await this.persistAndEmit();
-      return;
+    const scope: ChatScope | undefined = input.scope ?? matched?.scope;
+    const targetId = (input.target_id || matched?.targetId || '').trim();
+    if (!scope || !targetId) {
+      return { ok: false, error: '未找到有效的回复目标，请传入正确的 request_id 或 scope + target_id' };
     }
 
-    if (event.state === 'done') {
-      const lines = await this.dispatcher.readTerminalOutput(event.terminalId);
-      const { outputSummary, replyDraft } = this.dispatcher.extractReplyDraft(lines, task);
-      task.outputSummary = outputSummary;
-      task.replyDraft = replyDraft;
-      this.terminalTaskMap.delete(event.terminalId);
-      await this.finishTaskOutput(task);
-      await this.persistAndEmit();
-    }
-  }
-
-  private async finishTaskOutput(task: TaskItem): Promise<void> {
-    task.updatedAt = Date.now();
-    // Simulated tasks always stay in review so no real DingTalk message is sent
-    if (task.simulated) {
-      task.status = 'awaiting_reply_approval';
-      await this.addDiagnostic('info', 'reply', `模拟任务完成，等待审核草稿: ${task.title}`);
-      return;
-    }
-
-    if (task.riskLevel === 'L1_AUTO') {
-      const now = Date.now();
-      this.ledger = await this.store.loadAutoReplyLedger(now);
-      const lastSent = this.ledger.lastByConversation[task.conversationId] ?? 0;
-      const inCooldown = this.config.replyCooldownSec > 0 && now - lastSent < this.config.replyCooldownSec * 1000;
-      const overDailyCap = this.ledger.count >= this.config.dailyAutoReplyLimit;
-
-      if (inCooldown || overDailyCap) {
-        task.status = 'awaiting_reply_approval';
-        await this.addDiagnostic(
-          'warn',
-          'reply',
-          `自动回复触发${inCooldown ? '会话冷却' : '每日上限'}，已转为待人工确认: ${task.title}`
-        );
-        await this.notify('oneinone 待确认回复', task.title);
-        return;
-      }
-
+    if (this.config.replyMode === 'auto') {
+      const dwsPath = resolveDwsBinary(this.config.dwsPath) || this.config.dwsPath || 'dws';
       try {
-        await this.deliverReplyToDingTalk(task, task.replyDraft || `已完成「${task.title}」`);
-        this.ledger.count += 1;
-        this.ledger.lastByConversation[task.conversationId] = now;
-        await this.store.saveAutoReplyLedger(this.ledger);
+        await this.dwsClient.sendReply(
+          dwsPath,
+          this.config.dwsProfile,
+          scope === 'group'
+            ? { scope: 'group', conversationId: targetId }
+            : { scope: 'direct', conversationId: matched?.conversationId ?? targetId, senderOpenDingtalkId: targetId },
+          markdown
+        );
+        if (matched) {
+          matched.status = 'replied';
+          matched.updatedAt = Date.now();
+          await this.store.saveDeliveries(this.deliveries);
+        }
+        await this.addDiagnostic('info', 'reply', `已自动回复钉钉 (${scope}:${targetId})`);
+        this.emitState();
+        return { ok: true, status: 'sent', target_id: targetId };
       } catch (err) {
-        task.status = 'awaiting_reply_approval';
-        task.error = redactSecrets(err instanceof Error ? err.message : String(err));
-        await this.addDiagnostic('error', 'reply', `自动回发失败，已转为待人工确认: ${task.error}`);
+        const msg = redactSecrets(err instanceof Error ? err.message : String(err));
+        await this.addDiagnostic('error', 'reply', `自动回复钉钉失败: ${msg}`);
+        return { ok: false, error: msg };
       }
-      return;
     }
 
-    task.status = 'awaiting_reply_approval';
-    await this.notify('oneinone 待审核回复', `[${task.kind}] ${task.title}`);
-  }
-
-  private async deliverReplyToDingTalk(task: TaskItem, content: string): Promise<void> {
-    if (task.simulated) {
-      task.replyDraft = content;
-      task.replySentAt = Date.now();
-      task.replyTargetSummary = `[模拟回发] ${task.scope === 'group' ? task.conversationId : task.senderOpenDingtalkId}`;
-      task.status = 'completed';
-      task.updatedAt = Date.now();
-      await this.addDiagnostic('info', 'reply', `模拟已发送回复: ${task.title}`);
-      return;
+    // confirm mode -> create pending reply draft for user approval
+    const now = Date.now();
+    const draft: PendingReplyDraft = {
+      id: makeId('draft'),
+      ...(matched ? { requestId: matched.id, conversationId: matched.conversationId, senderName: matched.senderName } : {}),
+      scope,
+      targetId,
+      botName: this.config.targetBot || 'Orca Bot',
+      markdown,
+      status: 'pending',
+      createdAt: now,
+      updatedAt: now
+    };
+    this.drafts = [draft, ...this.drafts].slice(0, STORAGE_LIMITS.maxDrafts);
+    if (matched) {
+      matched.status = 'pending_reply';
+      matched.updatedAt = now;
+      await this.store.saveDeliveries(this.deliveries);
     }
-
-    await this.dwsClient.sendReply(
-      this.config.dwsPath,
-      this.config.dwsProfile,
-      {
-        scope: task.scope,
-        conversationId: task.conversationId,
-        senderOpenDingtalkId: task.senderOpenDingtalkId,
-        replyToMessageId: task.anchorMessageId
-      },
-      content,
-      false
-    );
-    task.replyDraft = content;
-    task.replySentAt = Date.now();
-    task.replyTargetSummary = task.scope === 'group' ? `群聊 ${task.conversationId}` : `单聊 ${task.senderOpenDingtalkId}`;
-    task.status = 'completed';
-    task.updatedAt = Date.now();
-    await this.addDiagnostic('info', 'reply', `已通过 dws 发回钉钉: ${task.title}`);
+    await this.store.saveDrafts(this.drafts);
+    await this.notify('钉钉回复待确认', `${draft.senderName || targetId}: ${truncateText(markdown, 80)}`);
+    await this.updateStatusBar();
+    this.emitState();
+    return { ok: true, status: 'pending_approval', draft_id: draft.id, target_id: targetId };
   }
 
-  async approveExecution(taskId: string): Promise<TaskItem | null> {
-    const task = this.tasks.find(t => t.id === taskId);
-    if (!task || task.status !== 'awaiting_exec_approval') return null;
-    task.execApproved = true;
-    task.updatedAt = Date.now();
-    const batch = this.taskBatchMap.get(task.id) ?? null;
-    await this.executeDispatch(task, batch);
-    await this.persistAndEmit();
-    return task;
-  }
-
-  async approveReply(taskId: string, editedReply?: string): Promise<TaskItem | null> {
-    const task = this.tasks.find(t => t.id === taskId);
-    if (!task || task.status !== 'awaiting_reply_approval') return null;
-    const text = (editedReply ?? task.replyDraft ?? '').trim();
+  async approveReplyDraft(draftId: string, editedMarkdown?: string): Promise<PendingReplyDraft> {
+    const draft = this.drafts.find(d => d.id === draftId);
+    if (!draft) {
+      throw new Error('未找到对应的回复草稿');
+    }
+    const text = (editedMarkdown !== undefined ? editedMarkdown : draft.markdown).trim();
     if (!text) {
       throw new Error('回复内容不能为空');
     }
+
+    const dwsPath = resolveDwsBinary(this.config.dwsPath) || this.config.dwsPath || 'dws';
     try {
-      await this.deliverReplyToDingTalk(task, text);
+      await this.dwsClient.sendReply(
+        dwsPath,
+        this.config.dwsProfile,
+        draft.scope === 'group'
+          ? { scope: 'group', conversationId: draft.targetId }
+          : {
+              scope: 'direct',
+              conversationId: draft.conversationId ?? draft.targetId,
+              senderOpenDingtalkId: draft.targetId
+            },
+        text
+      );
+      draft.markdown = text;
+      draft.status = 'sent';
+      draft.error = undefined;
+      draft.updatedAt = Date.now();
+      if (draft.requestId) {
+        const delivery = this.deliveries.find(d => d.id === draft.requestId);
+        if (delivery) {
+          delivery.status = 'replied';
+          delivery.updatedAt = Date.now();
+          await this.store.saveDeliveries(this.deliveries);
+        }
+      }
+      await this.addDiagnostic('info', 'reply', `已确认并回复钉钉 (${draft.scope}:${draft.targetId})`);
     } catch (err) {
-      task.error = redactSecrets(err instanceof Error ? err.message : String(err));
-      task.updatedAt = Date.now();
-      await this.addDiagnostic('error', 'reply', `发送钉钉回复失败: ${task.error}`);
-      await this.persistAndEmit();
-      throw err;
+      const msg = redactSecrets(err instanceof Error ? err.message : String(err));
+      draft.status = 'failed';
+      draft.error = msg;
+      draft.updatedAt = Date.now();
+      await this.addDiagnostic('error', 'reply', `回复钉钉失败: ${msg}`);
+      await this.store.saveDrafts(this.drafts);
+      await this.updateStatusBar();
+      this.emitState();
+      throw new Error(msg);
     }
-    await this.persistAndEmit();
-    return task;
+
+    await this.store.saveDrafts(this.drafts);
+    await this.updateStatusBar();
+    this.emitState();
+    return draft;
   }
 
-  async rejectTask(taskId: string, reason?: string): Promise<TaskItem | null> {
-    const task = this.tasks.find(t => t.id === taskId);
-    if (!task) return null;
-    if (task.orcaTerminalId) {
-      this.terminalTaskMap.delete(task.orcaTerminalId);
-    }
-    task.status = 'rejected';
-    task.error = reason ? truncateText(reason, 200) : undefined;
-    task.updatedAt = Date.now();
-    await this.addDiagnostic('info', 'system', `已忽略/拒绝任务: ${task.title}`);
-    await this.persistAndEmit();
-    return task;
+  async rejectReplyDraft(draftId: string): Promise<void> {
+    const draft = this.drafts.find(d => d.id === draftId);
+    if (!draft) return;
+    draft.status = 'rejected';
+    draft.updatedAt = Date.now();
+    await this.store.saveDrafts(this.drafts);
+    await this.updateStatusBar();
+    this.emitState();
   }
 
-  async openTaskWorkspace(taskId: string): Promise<boolean> {
-    const task = this.tasks.find(t => t.id === taskId);
-    if (!task || task.simulated) return false;
-    if (task.orcaTerminalId && this.orca.host.has('terminal.focus')) {
-      try {
-        await this.orca.host.call('terminal.focus', { terminalId: task.orcaTerminalId });
-        return true;
-      } catch {
-        // fallback to workspace.open
+  async clearDeliveries(): Promise<void> {
+    this.deliveries = [];
+    this.drafts = this.drafts.filter(d => d.status === 'pending');
+    await this.store.saveDeliveries(this.deliveries);
+    await this.store.saveDrafts(this.drafts);
+    this.emitState();
+  }
+
+  private async ensureMcpServer(): Promise<string> {
+    if (this.injectedMcpServer) {
+      this.mcpServer = this.injectedMcpServer;
+      return this.mcpServer.isRunning() ? this.mcpServer.getUrl() : await this.mcpServer.start();
+    }
+    if (!this.mcpServer) {
+      this.mcpServer = new DingTalkMcpServer({
+        port: this.config.mcpPort,
+        token: this.mcpToken,
+        log: msg => this.orca.log(`[oneinone:mcp] ${msg}`),
+        handlers: {
+          onReply: input => this.handleMcpReply(input),
+          onRecent: async ({ limit }) => {
+            const n = limit ?? 10;
+            return {
+              ok: true,
+              items: this.deliveries.slice(0, n).map(d => ({
+                request_id: d.id,
+                scope: d.scope,
+                target_id: d.targetId,
+                sender_name: d.senderName,
+                content: d.content,
+                status: d.status,
+                image_count: d.imagePaths.length,
+                created_at: new Date(d.createdAt).toISOString()
+              }))
+            };
+          },
+          onStatus: async () => ({
+            ok: true,
+            listener_running: this.listenerStatus.running,
+            target_bot: this.config.targetBot,
+            reply_mode: this.config.replyMode,
+            pending_drafts: this.drafts.filter(d => d.status === 'pending').length,
+            dws_found: this.env.dwsFound
+          })
+        }
+      });
+    }
+    return await this.mcpServer.start();
+  }
+
+  private async safeListWorkspaces(): Promise<OrcaWorkspaceInfo[]> {
+    if (this.disposed || !this.orca.host.has('workspace.list')) return [];
+    try {
+      const res = (await this.orca.host.call('workspace.list', {})) as { workspaces?: OrcaWorkspaceInfo[] };
+      return Array.isArray(res?.workspaces) ? res.workspaces : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private async syncHostSetting(key: string, value: unknown): Promise<void> {
+    if (this.disposed) return;
+    try {
+      if (this.orca.settings?.set) {
+        await this.orca.settings.set(key, value);
+      } else if (this.orca.host.has('settings.set')) {
+        await this.orca.host.call('settings.set', { key, value });
       }
+    } catch {
+      // Never fail if settings sync is denied or consent revoked
     }
-    if (task.orcaWorkspaceId && this.orca.host.has('workspace.open')) {
-      try {
-        await this.orca.host.call('workspace.open', { workspaceId: task.orcaWorkspaceId });
-        return true;
-      } catch {
-        return false;
-      }
-    }
-    return false;
   }
 
-  async clearFinishedTasks(): Promise<number> {
-    const before = this.tasks.length;
-    this.tasks = this.tasks.filter(
-      t => t.status !== 'completed' && t.status !== 'rejected' && t.status !== 'failed'
-    );
-    const removed = before - this.tasks.length;
-    await this.persistAndEmit();
-    return removed;
-  }
-
-  private async addDiagnostic(
-    level: 'info' | 'warn' | 'error',
-    stage: DiagnosticEntry['stage'],
-    message: string
-  ): Promise<void> {
+  private async addDiagnostic(level: 'info' | 'warn' | 'error', stage: string, message: string): Promise<void> {
+    if (this.disposed) return;
     const entry: DiagnosticEntry = {
-      id: `diag_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      id: makeId('log'),
+      timestamp: Date.now(),
       level,
       stage,
-      message: redactSecrets(message),
-      timestamp: Date.now()
+      message: truncateText(redactSecrets(message), 400)
     };
-    this.diagnostics.unshift(entry);
-    this.diagnostics = this.diagnostics.slice(0, 50);
-    await this.store.saveDiagnostics(this.diagnostics);
-    this.orca.log(`[oneinone:${stage}] ${entry.message}`);
+    this.diagnostics = [entry, ...this.diagnostics].slice(0, STORAGE_LIMITS.maxDiagnostics);
+    try {
+      this.orca.log(`[oneinone:${stage}] ${entry.message}`);
+    } catch {
+      // ignore
+    }
+    await this.store.saveDiagnostics(this.diagnostics).catch(() => undefined);
+    this.emitState();
   }
 
   private async notify(title: string, body: string): Promise<void> {
-    if (!this.orca.host.has('notifications.show')) return;
+    if (this.disposed || !this.orca.host.has('notifications.show')) return;
     try {
-      await this.orca.host.call('notifications.show', { title, body: truncateText(body, 160) });
+      await this.orca.host.call('notifications.show', {
+        title,
+        body: truncateText(body, 160)
+      });
     } catch {
-      // non-fatal
+      // ignore
     }
   }
 
   private async updateStatusBar(): Promise<void> {
-    if (!this.orca.host.has('statusBar.update')) return;
-    const snap = this.getSnapshot();
-    const pending = snap.counts.pendingApproval;
-    const readyCount =
-      (snap.listener.direct.state === 'ready' ? 1 : 0) +
-      (snap.listener.group.state === 'ready' ? 1 : 0);
-    const hasErr =
-      snap.listener.direct.state === 'error' ||
-      snap.listener.direct.state === 'cooldown' ||
-      snap.listener.group.state === 'error' ||
-      snap.listener.group.state === 'cooldown';
+    if (this.disposed || !this.orca.host.has('statusBar.update')) return;
+    const pending = this.drafts.filter(d => d.status === 'pending').length;
+    let text = '钉钉Bot: 待配置';
+    let tone: 'neutral' | 'accent' | 'success' | 'warning' | 'danger' = 'neutral';
 
-    let text = 'oneinone: 已停止';
-    let tone: 'neutral' | 'success' | 'warning' | 'danger' = 'neutral';
-
-    if (hasErr) {
-      text = `oneinone: 监听异常${pending > 0 ? ` · ${pending} 待审` : ''}`;
+    if (this.listenerStatus.direct.state === 'cooldown' || this.listenerStatus.group.state === 'cooldown') {
+      text = '钉钉Bot: 冷却中';
       tone = 'danger';
-    } else if (snap.listener.running) {
-      text = `oneinone: 监听中(${readyCount})${pending > 0 ? ` · ${pending} 待审` : ''}`;
-      tone = pending > 0 ? 'warning' : 'success';
     } else if (pending > 0) {
-      text = `oneinone: ${pending} 待审批`;
+      text = `钉钉Bot: ${pending} 待确认`;
       tone = 'warning';
+    } else if (this.listenerStatus.running) {
+      text = `钉钉Bot: 监听中`;
+      tone = 'success';
+    } else if (this.config.targetBot) {
+      text = `钉钉Bot: ${truncateText(this.config.targetBot, 10)}`;
+      tone = 'neutral';
     }
 
     try {
       await this.orca.host.call('statusBar.update', {
         id: 'oneinone-status',
         text,
+        icon: 'bot',
         tone,
-        tooltip: `单聊: ${snap.listener.direct.state} | 群聊: ${snap.listener.group.state} | 待审批: ${pending}`
+        tooltip: this.config.targetBot
+          ? `oneinone 已绑定 Bot「${this.config.targetBot}」，点击启停监听`
+          : 'oneinone 钉钉 Bot 桥接（点击启停监听）'
       });
     } catch {
-      // non-fatal
+      // ignore consent/shutdown errors
     }
-  }
-
-  private async persistAndEmit(): Promise<void> {
-    await this.store.saveTasks(this.tasks);
-    await this.updateStatusBar();
-    this.emitState();
   }
 
   private emitState(): void {
+    if (this.disposed) return;
     try {
-      this.orca.panels.post('oneinone.state', this.getSnapshot());
+      this.orca.panels.post('oneinone.state', toJsonSafe(this.getSnapshot()));
     } catch {
-      // ignore if no panel open
+      // ignore when no panel is open or worker is stopping
     }
   }
+}
+
+export function isLocalFilePresent(path: string): boolean {
+  return Boolean(path && existsSync(path));
 }

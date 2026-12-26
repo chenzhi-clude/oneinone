@@ -1,10 +1,10 @@
 {
   "name": "oneinone",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "license": "MIT",
-  "description": "Orca native plugin for DingTalk (dws) full IM monitoring, lightweight triage, task routing, and guardrail-protected replies.",
+  "description": "Orca native plugin that bridges DingTalk (dws) full IM messages and screenshots directly into your Orca Bot via MCP.",
   "engines": {
     "node": ">=22.0.0"
   },
