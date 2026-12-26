@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import type { MessageBatch } from '../src/types.ts';
-import { resolveDwsBinary, resolveOrcaBinary } from '../src/dws/client.ts';
+import { buildCleanChildEnv, resolveDwsBinary, resolveOrcaBinary } from '../src/dws/client.ts';
 import {
   attachDingTalkToolToBot,
   deliverBatchToBot,
@@ -41,6 +41,65 @@ describe('bot-bridge & cross-platform CLI resolution', () => {
       'C:\\Program Files\\Orca\\orca.exe'
     );
     assert.equal(resolveOrcaBinary('custom-orca', { ORCA_CLI_COMMAND: 'ignored' }), 'custom-orca');
+  });
+
+  it('skips Windows desktop Orca.exe, picks resources\\bin\\orca.exe, and cleans Electron/Bun env vars', () => {
+    const desktopExe = 'C:\\Users\\Admin\\AppData\\Local\\Programs\\orca\\Orca.exe';
+    const cliExe = 'C:\\Users\\Admin\\AppData\\Local\\Programs\\orca\\resources\\bin\\orca.exe';
+    const appAsar = 'C:\\Users\\Admin\\AppData\\Local\\Programs\\orca\\resources\\app.asar';
+    const files = new Set([desktopExe, cliExe, appAsar]);
+
+    // 1. Unset ORCA_CLI_COMMAND with cwd & execPath at desktop install dir
+    assert.equal(
+      resolveOrcaBinary('', {
+        platform: 'win32',
+        env: {
+          PATH: 'C:\\Windows\\System32',
+          LOCALAPPDATA: 'C:\\Users\\Admin\\AppData\\Local',
+          USERPROFILE: 'C:\\Users\\Admin'
+        },
+        execPath: desktopExe,
+        cwd: 'C:\\Users\\Admin\\AppData\\Local\\Programs\\orca',
+        isExecutable: p => files.has(p),
+        exists: p => files.has(p)
+      }),
+      cliExe
+    );
+
+    // 2. PATH puts desktop install dir before resources\bin AND ORCA_CLI_COMMAND points to desktop Orca.exe
+    assert.equal(
+      resolveOrcaBinary('', {
+        platform: 'win32',
+        env: {
+          ORCA_CLI_COMMAND: 'C:\\Users\\Admin\\AppData\\Local\\Programs\\orca\\orca.exe',
+          PATH: 'C:\\Users\\Admin\\AppData\\Local\\Programs\\orca;C:\\Users\\Admin\\AppData\\Local\\Programs\\orca\\resources\\bin',
+          LOCALAPPDATA: 'C:\\Users\\Admin\\AppData\\Local',
+          USERPROFILE: 'C:\\Users\\Admin'
+        },
+        execPath: 'C:\\Other\\Electron.exe',
+        cwd: 'C:\\Temp',
+        isExecutable: p => files.has(p) || p.toLowerCase() === desktopExe.toLowerCase(),
+        exists: p => files.has(p)
+      }),
+      cliExe
+    );
+
+    // 3. Strips ELECTRON_RUN_AS_NODE (case-insensitive on win32) and BUN_BE_BUN while keeping Orca vars
+    const cleaned = buildCleanChildEnv(
+      {
+        PATH: 'C:\\Windows\\System32',
+        ORCA_USER_DATA_PATH: 'C:\\Users\\Admin\\AppData\\Roaming\\Orca',
+        electron_run_as_node: '1',
+        ELECTRON_RUN_AS_NODE: '1',
+        BUN_BE_BUN: '1'
+      },
+      'win32'
+    );
+    assert.equal(cleaned.ELECTRON_RUN_AS_NODE, undefined);
+    assert.equal(cleaned.electron_run_as_node, undefined);
+    assert.equal(cleaned.BUN_BE_BUN, undefined);
+    assert.equal(cleaned.ORCA_USER_DATA_PATH, 'C:\\Users\\Admin\\AppData\\Roaming\\Orca');
+    assert.equal(cleaned.PATH, 'C:\\Windows\\System32');
   });
 
   it('discovers local Orca bots from bot.json and SOUL.md and matches home workspace', async () => {

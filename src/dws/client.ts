@@ -1,7 +1,7 @@
 import { execFile as nodeExecFile, spawn as nodeSpawn } from 'node:child_process';
-import { accessSync, constants, statSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { delimiter, isAbsolute, join } from 'node:path';
+import { accessSync, constants, existsSync, statSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { delimiter, isAbsolute, join, win32 } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { ChildProcess } from 'node:child_process';
 import type {
@@ -116,14 +116,163 @@ export function resolveDwsBinary(
   return null;
 }
 
+export interface ResolveOrcaBinaryOptions {
+  env?: Record<string, string | undefined>;
+  platform?: string;
+  homeDir?: string;
+  execPath?: string;
+  cwd?: string;
+  isExecutable?: (filePath: string) => boolean;
+  exists?: (filePath: string) => boolean;
+}
+
+const ORCA_OPTION_KEYS = new Set([
+  'env',
+  'platform',
+  'homeDir',
+  'execPath',
+  'cwd',
+  'isExecutable',
+  'exists'
+]);
+
+function readEnvValue(
+  env: Record<string, string | undefined>,
+  key: string,
+  platform: string
+): string {
+  const direct = env[key];
+  if (typeof direct === 'string') return direct;
+  if (platform === 'win32') {
+    const upper = key.toUpperCase();
+    for (const [k, v] of Object.entries(env)) {
+      if (k.toUpperCase() === upper && typeof v === 'string') return v;
+    }
+  }
+  return '';
+}
+
+export function buildCleanChildEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  platform: string = process.platform
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (value === undefined) continue;
+    const compare = platform === 'win32' ? key.toUpperCase() : key;
+    if (compare === 'ELECTRON_RUN_AS_NODE' || compare === 'BUN_BE_BUN') continue;
+    env[key] = value;
+  }
+  return env;
+}
+
+function isWindowsDesktopOrcaApp(
+  candidatePath: string,
+  execPath: string,
+  existsFn: (p: string) => boolean
+): boolean {
+  const trimmed = candidatePath.trim().replace(/^"(.*)"$/, '$1');
+  if (!trimmed) return false;
+  if (win32.basename(trimmed).toLowerCase() !== 'orca.exe') return false;
+  const candidateDir = win32.dirname(trimmed).toLowerCase();
+  if (execPath && candidateDir === win32.dirname(execPath).toLowerCase()) {
+    return true;
+  }
+  return existsFn(win32.join(win32.dirname(trimmed), 'resources', 'app.asar'));
+}
+
 export function resolveOrcaBinary(
   configuredPath: string = '',
-  env: Record<string, string | undefined> = process.env
+  envOrOptions: Record<string, string | undefined> | ResolveOrcaBinaryOptions = process.env
 ): string {
+  const isOptionsObj =
+    Boolean(envOrOptions) &&
+    typeof envOrOptions === 'object' &&
+    Object.keys(envOrOptions).some(k => ORCA_OPTION_KEYS.has(k));
+
+  const opts: ResolveOrcaBinaryOptions = isOptionsObj
+    ? (envOrOptions as ResolveOrcaBinaryOptions)
+    : { env: envOrOptions as Record<string, string | undefined> };
+
+  const env = opts.env ?? process.env;
+  const platform = opts.platform ?? process.platform;
+  const homeDir =
+    opts.homeDir ??
+    (readEnvValue(env, 'USERPROFILE', platform) || readEnvValue(env, 'HOME', platform) || homedir());
+  const execPath = opts.execPath ?? process.execPath;
+  const cwd = opts.cwd ?? process.cwd();
+  const check = opts.isExecutable ?? ((p: string) => isExecutableFile(p, platform));
+  const existsFn = opts.exists ?? existsSync;
+
   const trimmed = configuredPath.trim();
-  if (trimmed) return expandHomePath(trimmed);
-  const fromEnv = env.ORCA_CLI_COMMAND?.trim();
-  if (fromEnv) return fromEnv;
+  if (trimmed) return expandHomePath(trimmed, homeDir);
+
+  const fromEnv = readEnvValue(env, 'ORCA_CLI_COMMAND', platform).trim();
+  if (fromEnv) {
+    if (platform !== 'win32' || !isWindowsDesktopOrcaApp(fromEnv, execPath, existsFn)) {
+      return fromEnv;
+    }
+  }
+
+  const envPath = readEnvValue(env, 'PATH', platform);
+  const pathDirs = splitEnvPath(envPath, platform);
+
+  if (platform === 'win32') {
+    const candidates: string[] = [];
+    const addWinBinDir = (dir: string) => {
+      if (!dir) return;
+      candidates.push(win32.join(dir, 'orca.exe'), win32.join(dir, 'orca.cmd'));
+    };
+
+    if (execPath) addWinBinDir(win32.join(win32.dirname(execPath), 'resources', 'bin'));
+    if (cwd) addWinBinDir(win32.join(cwd, 'resources', 'bin'));
+    for (const dir of pathDirs) {
+      addWinBinDir(dir);
+    }
+    const localAppData = readEnvValue(env, 'LOCALAPPDATA', platform);
+    if (localAppData) {
+      addWinBinDir(win32.join(localAppData, 'Programs', 'orca', 'resources', 'bin'));
+      addWinBinDir(win32.join(localAppData, 'orca', 'resources', 'bin'));
+    }
+    if (homeDir) {
+      addWinBinDir(win32.join(homeDir, '.local', 'bin'));
+    }
+
+    for (const candidate of candidates) {
+      if (isWindowsDesktopOrcaApp(candidate, execPath, existsFn)) continue;
+      if (check(candidate)) return candidate;
+    }
+    return 'orca';
+  }
+
+  const candidates: string[] = [];
+  const cliBinDir = readEnvValue(env, 'ORCA_CLI_BIN_DIR', platform).trim();
+  if (platform === 'darwin') {
+    if (cliBinDir) candidates.push(join(cliBinDir, 'orca'));
+    for (const dir of pathDirs) candidates.push(join(dir, 'orca'));
+    candidates.push(
+      '/Applications/Orca.app/Contents/Resources/bin/orca',
+      join(homeDir, '.local', 'bin', 'orca'),
+      '/opt/homebrew/bin/orca',
+      '/usr/local/bin/orca'
+    );
+  } else {
+    if (cliBinDir) candidates.push(join(cliBinDir, 'orca'));
+    for (const dir of pathDirs) {
+      candidates.push(join(dir, 'orca-ide'), join(dir, 'orca'));
+    }
+    candidates.push(
+      join(homeDir, '.local', 'bin', 'orca-ide'),
+      join(homeDir, '.local', 'bin', 'orca'),
+      '/usr/local/bin/orca-ide',
+      '/usr/local/bin/orca'
+    );
+  }
+
+  for (const candidate of candidates) {
+    if (check(candidate)) return candidate;
+  }
+
   return 'orca';
 }
 
@@ -145,8 +294,9 @@ export function defaultExecFile(
         timeout: timeoutMs,
         maxBuffer: 4 * 1024 * 1024,
         windowsHide: true,
-        ...(needsWindowsShell(cmd) ? { shell: true } : {}),
-        ...(cwd ? { cwd } : {})
+        cwd: cwd || tmpdir(),
+        env: buildCleanChildEnv(),
+        ...(needsWindowsShell(cmd) ? { shell: true } : {})
       },
       (err, stdout, stderr) => {
         if (err) {
@@ -164,6 +314,8 @@ function defaultSpawn(cmd: string, args: string[]): ChildProcess {
   return nodeSpawn(cmd, args, {
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
+    cwd: tmpdir(),
+    env: buildCleanChildEnv(),
     ...(needsWindowsShell(cmd) ? { shell: true } : {})
   });
 }

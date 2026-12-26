@@ -265,6 +265,7 @@
               <input type="text" data-adv="orcaCliPath" placeholder="留空自动查找" value="${esc(adv.orcaCliPath)}" />
             </label>
           </div>
+          ${snap.env?.orcaCliResolvedPath ? `<div class="muted mono" style="word-break:break-all;">当前检测到的 orca CLI: ${esc(snap.env.orcaCliResolvedPath)}</div>` : ''}
 
           <label class="field">
             <span>DWS 账号 Profile（留空使用默认账号）</span>
