@@ -190,7 +190,23 @@ describe('OneInOneEngine Bot Bridge integration', () => {
       await engine.approveReplyDraft(mcpRes.draft_id!);
       assert.equal(dwsSent.length, 1);
       assert.equal(dwsSent[0][dwsSent[0].indexOf('--group') + 1], 'cid_orders');
-      assert.equal(engine.getSnapshot().deliveries[0].status, 'replied');
+      const finalSnap = engine.getSnapshot();
+      assert.equal(finalSnap.deliveries[0].status, 'replied');
+      const assertNoUndefined = (val: unknown, path: string): void => {
+        if (val === null || typeof val !== 'object') return;
+        if (Array.isArray(val)) {
+          val.forEach((item, idx) => {
+            assert.notEqual(item, undefined, `${path}[${idx}] must not be undefined`);
+            assertNoUndefined(item, `${path}[${idx}]`);
+          });
+          return;
+        }
+        for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+          assert.notEqual(v, undefined, `${path}.${k} must not be undefined`);
+          assertNoUndefined(v, `${path}.${k}`);
+        }
+      };
+      assertNoUndefined(finalSnap, 'snapshot');
     } finally {
       await engine.shutdown();
       rmSync(tempRoot, { recursive: true, force: true });

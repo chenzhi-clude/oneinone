@@ -75,7 +75,7 @@ describe('dws parser', () => {
 
   it('builds exact ID-based reply and listen args without display names', () => {
     assert.deepEqual(buildDwsListenArgs('direct', 'corp_a'), [
-      '--profile', 'corp_a', 'event', '+listen-im', '--kind', 'all-direct', '--flatten', '-f', 'ndjson'
+      '--profile', 'corp_a', 'event', '+listen-im', '--kind', 'all-direct', '-f', 'ndjson'
     ]);
     assert.deepEqual(
       buildDwsReplyArgs({ scope: 'group', conversationId: 'cid_xyz', senderOpenDingtalkId: 'od_1' }, '已处理', 'corp_a'),
@@ -94,6 +94,31 @@ describe('dws parser', () => {
       ),
       ['chat', '+messages-reply', '--group', 'cid_xyz', '--message-id', 'msg_7', '--markdown', '引用回复']
     );
+  });
+
+  it('unwraps unflattened object data/payload envelopes preserving outer metadata', () => {
+    const parsed = parseDwsNdjsonLine(
+      JSON.stringify({
+        type: 'im.message.receive',
+        event_id: 'evt_outer_99',
+        timestamp: 1760000000,
+        data: {
+          conversation_id: 'cid_env',
+          message_id: 'msg_env_1',
+          sender: '赵六',
+          sender_open_dingtalk_id: 'od_zl',
+          content: '测试未展平对象事件'
+        }
+      }),
+      'group'
+    );
+    assert.ok(parsed);
+    assert.equal(parsed.eventId, 'evt_outer_99');
+    assert.equal(parsed.conversationId, 'cid_env');
+    assert.equal(parsed.messageId, 'msg_env_1');
+    assert.equal(parsed.senderName, '赵六');
+    assert.equal(parsed.content, '测试未展平对象事件');
+    assert.equal(parsed.timestamp, 1760000000 * 1000);
   });
 
   it('detects direct, quoted, and forwarded images while ignoring non-image files', () => {
@@ -177,7 +202,7 @@ describe('dws parser', () => {
     ]);
     assert.deepEqual(buildDwsMgetDownloadArgs('cid_outer', ['msg_outer', 'msg_2'], './batch_1', 'corp_x'), [
       '--profile', 'corp_x',
-      'chat', '+messages-mget', '--group', 'cid_outer', '--message-ids', 'msg_outer,msg_2',
+      'chat', '+messages-mget', '--msg-ids', 'msg_outer,msg_2',
       '--download-resources', '--output-dir', './batch_1', '-f', 'json'
     ]);
   });

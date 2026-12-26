@@ -117,7 +117,9 @@ export async function discoverLocalOrcaBots(options?: {
         ? unwrapped
         : isPlainObject(unwrapped) && Array.isArray(unwrapped.bots)
           ? unwrapped.bots
-          : [];
+          : isPlainObject(unwrapped) && Array.isArray(unwrapped.items)
+            ? unwrapped.items
+            : [];
       for (const item of rows) {
         if (!isPlainObject(item)) continue;
         const name = typeof item.name === 'string' ? item.name.trim() : '';
@@ -342,6 +344,8 @@ export async function deliverBatchToBot(opts: {
   const args: string[] = [
     'orchestration',
     'send',
+    '--from',
+    'oneinone-dingtalk',
     '--to',
     `bot:${opts.targetBot}`,
     '--type',

@@ -542,7 +542,13 @@ export class DwsListenerSupervisor {
     ms.lastRetryable = 'unknown';
     ms.lastRetryAfterSec = undefined;
     ms.terminalHold = false;
-    ms.status = { ...ms.status, state: 'starting', lastError: undefined, nextRetryAt: undefined };
+    ms.status = {
+      state: 'starting',
+      retriesUsed: ms.status.retriesUsed,
+      ...(ms.status.subscribeId ? { subscribeId: ms.status.subscribeId } : {}),
+      ...(ms.status.lastReadyAt !== undefined ? { lastReadyAt: ms.status.lastReadyAt } : {}),
+      ...(ms.status.lastEventAt !== undefined ? { lastEventAt: ms.status.lastEventAt } : {})
+    };
     this.emitStatus();
 
     const args = buildDwsListenArgs(scope, this.profile);
@@ -578,9 +584,14 @@ export class DwsListenerSupervisor {
         if (sig.ready) {
           ms.status.state = 'ready';
           ms.status.lastReadyAt = Date.now();
-          ms.status.subscribeId = sig.subscribeId;
+          if (sig.subscribeId) {
+            ms.status.subscribeId = sig.subscribeId;
+          } else {
+            delete ms.status.subscribeId;
+          }
           ms.status.retriesUsed = 0;
-          ms.status.lastError = undefined;
+          delete ms.status.lastError;
+          delete ms.status.nextRetryAt;
           this.callbacks.onLog('info', `[${scope}] 监听已就绪${sig.subscribeId ? ` (${sig.subscribeId})` : ''}`);
           this.emitStatus();
         }
@@ -613,7 +624,7 @@ export class DwsListenerSupervisor {
 
       if (!this.running) {
         ms.status.state = 'stopped';
-        ms.status.nextRetryAt = undefined;
+        delete ms.status.nextRetryAt;
         this.emitStatus();
         return;
       }
@@ -672,7 +683,7 @@ export class DwsListenerSupervisor {
     const proc = ms.proc;
     if (!proc) {
       ms.status.state = 'stopped';
-      ms.status.nextRetryAt = undefined;
+      delete ms.status.nextRetryAt;
       return;
     }
 
@@ -683,7 +694,7 @@ export class DwsListenerSupervisor {
         settled = true;
         ms.proc = null;
         ms.status.state = 'stopped';
-        ms.status.nextRetryAt = undefined;
+        delete ms.status.nextRetryAt;
         resolve();
       };
 

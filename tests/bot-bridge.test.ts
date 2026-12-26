@@ -245,6 +245,8 @@ describe('bot-bridge & cross-platform CLI resolution', () => {
 
       assert.equal(res.messageId, 'm_1');
       assert.equal(res.chatId, 'sess_abc');
+      assert.equal(capturedArgs.includes('--from'), true);
+      assert.equal(capturedArgs[capturedArgs.indexOf('--from') + 1], 'oneinone-dingtalk');
       assert.equal(capturedArgs.includes('--to'), true);
       assert.equal(capturedArgs[capturedArgs.indexOf('--to') + 1], 'bot:钉钉总管');
       assert.equal(capturedArgs[capturedArgs.indexOf('--chat') + 1], 'new');

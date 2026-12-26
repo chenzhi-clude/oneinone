@@ -216,7 +216,7 @@ export class OneInOneEngine {
 
   getSnapshot(): EngineStateSnapshot {
     const pendingDrafts = this.drafts.filter(d => d.status === 'pending').length;
-    return {
+    return toJsonSafe({
       config: this.config,
       env: this.env,
       listener: this.listenerStatus,
@@ -227,7 +227,7 @@ export class OneInOneEngine {
         pendingDrafts,
         deliveries: this.deliveries.length
       }
-    };
+    });
   }
 
   async refreshEnvironment(): Promise<EnvironmentStatus> {
@@ -499,7 +499,7 @@ export class OneInOneEngine {
       batchId: batch.batchId,
       scope: batch.scope,
       conversationId: batch.conversationId,
-      openDingTalkId: batch.senderOpenDingtalkId || undefined,
+      ...(batch.senderOpenDingtalkId ? { openDingTalkId: batch.senderOpenDingtalkId } : {}),
       targetId,
       senderName: batch.senderName,
       content: truncateText(batch.combinedText, 500),
@@ -649,7 +649,7 @@ export class OneInOneEngine {
       );
       draft.markdown = text;
       draft.status = 'sent';
-      draft.error = undefined;
+      delete draft.error;
       draft.updatedAt = Date.now();
       if (draft.requestId) {
         const delivery = this.deliveries.find(d => d.id === draft.requestId);

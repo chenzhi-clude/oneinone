@@ -193,14 +193,30 @@ export function parseDwsNdjsonLine(line: string, scope: ChatScope): DingTalkImEv
   const rec = asRecord(parsed);
   if (!rec) return null;
 
-  // Support optional transport envelope { data: "<json>" }
+  // Support optional transport envelope { data: "<json>" | { ... } } or { payload: { ... } }
   let root = rec;
-  if (typeof rec.data === 'string' && !rec.conversation_id && !rec.content) {
-    try {
-      const inner = asRecord(JSON.parse(rec.data));
-      if (inner) root = inner;
-    } catch {
-      return null;
+  if (!rec.conversation_id && !rec.open_conversation_id && !rec.content) {
+    let inner: Record<string, unknown> | null = null;
+    if (typeof rec.data === 'string') {
+      try {
+        inner = asRecord(JSON.parse(rec.data));
+      } catch {
+        return null;
+      }
+    } else {
+      inner = asRecord(rec.data) ?? asRecord(rec.payload);
+    }
+    if (inner) {
+      root = {
+        ...(rec.type !== undefined ? { type: rec.type } : {}),
+        ...(rec.event_type !== undefined ? { event_type: rec.event_type } : {}),
+        ...(rec.eventKey !== undefined ? { eventKey: rec.eventKey } : {}),
+        ...(rec.event_id !== undefined ? { event_id: rec.event_id } : {}),
+        ...(rec.eventId !== undefined ? { eventId: rec.eventId } : {}),
+        ...(rec.timestamp !== undefined ? { timestamp: rec.timestamp } : {}),
+        ...(rec.event_time !== undefined ? { event_time: rec.event_time } : {}),
+        ...inner
+      };
     }
   }
 
@@ -375,7 +391,6 @@ export function buildDwsListenArgs(scope: ChatScope, profile?: string): string[]
     '+listen-im',
     '--kind',
     scope === 'direct' ? 'all-direct' : 'all-group',
-    '--flatten',
     '-f',
     'ndjson'
   );
@@ -418,7 +433,7 @@ export function buildDwsResourceDownloadArgs(
 }
 
 export function buildDwsMgetDownloadArgs(
-  conversationId: string,
+  _conversationId: string,
   messageIds: string[],
   outputRelDir: string,
   profile?: string
@@ -428,9 +443,7 @@ export function buildDwsMgetDownloadArgs(
     ...prefix,
     'chat',
     '+messages-mget',
-    '--group',
-    conversationId,
-    '--message-ids',
+    '--msg-ids',
     messageIds.join(','),
     '--download-resources',
     '--output-dir',

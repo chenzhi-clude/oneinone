@@ -85,7 +85,11 @@ describe('DwsMediaDownloader', () => {
         c => c.args.includes('file_missing') && c.args.includes('mediaId')
       );
       assert.equal(badRetry, false, 'fileId RESOURCE_NOT_FOUND must never be rewritten as mediaId');
-      assert.equal(calls.some(c => c.args.includes('+messages-mget') && c.args.includes('m_2')), true);
+      const mgetCall = calls.find(c => c.args.includes('+messages-mget'));
+      assert.ok(mgetCall, 'should fall back to +messages-mget');
+      assert.equal(mgetCall.args.includes('--group'), false, '+messages-mget must not pass --group');
+      assert.equal(mgetCall.args.includes('--msg-ids'), true, '+messages-mget must pass --msg-ids');
+      assert.equal(mgetCall.args[mgetCall.args.indexOf('--msg-ids') + 1], 'm_2');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
