@@ -294,11 +294,15 @@ function formatCliError(err: Error, stdout?: string, stderr?: string): string {
           ? (parsed.error as Record<string, unknown>)
           : parsed;
       const parts: string[] = [];
-      for (const key of ['message', 'hint', 'reason', 'code']) {
+      for (const key of ['message', 'hint', 'reason', 'code', 'upstream_code', 'stage']) {
         const val = nested[key] ?? parsed[key];
         if (typeof val === 'string' && val.trim() && !parts.includes(val.trim())) {
           parts.push(val.trim());
         }
+      }
+      const details = nested.details ?? parsed.details;
+      if (details && typeof details === 'object' && Object.keys(details).length > 0) {
+        parts.push(`details=${JSON.stringify(details)}`);
       }
       if (parts.length > 0) {
         return redactSecrets(parts.join(' | '));

@@ -5,7 +5,9 @@ import {
   buildDwsMgetDownloadArgs,
   buildDwsReplyArgs,
   buildDwsResourceDownloadArgs,
+  formatDwsReplyRoute,
   isSelfSentEvent,
+  looksLikeOpenDingTalkId,
   parseDwsNdjsonLine,
   parseDwsStderrLine
 } from '../src/dws/parser.ts';
@@ -75,6 +77,11 @@ describe('dws parser', () => {
   });
 
   it('builds exact ID-based reply and listen args without display names', () => {
+    const validOpenId = 'DAAAAAAAAAAAiE';
+    assert.equal(looksLikeOpenDingTalkId(validOpenId), true);
+    assert.equal(looksLikeOpenDingTalkId('Dabcdef123456'), false);
+    assert.equal(looksLikeOpenDingTalkId('cid_dm_only'), false);
+
     assert.deepEqual(buildDwsListenArgs('direct', 'corp_a'), [
       '--profile', 'corp_a', 'event', '+listen-im', '--kind', 'all-direct', '-f', 'ndjson'
     ]);
@@ -82,19 +89,31 @@ describe('dws parser', () => {
       buildDwsReplyArgs({ scope: 'group', conversationId: 'cid_xyz', senderOpenDingtalkId: 'od_1' }, '已处理', 'corp_a'),
       ['--profile', 'corp_a', 'chat', '+messages-send', '--as', 'user', '--group', 'cid_xyz', '--markdown', '已处理', '--yes', '-f', 'json']
     );
+    const dmArgs = buildDwsReplyArgs({ scope: 'direct', conversationId: 'cid_dm', senderOpenDingtalkId: validOpenId }, '好的');
     assert.deepEqual(
-      buildDwsReplyArgs({ scope: 'direct', conversationId: 'cid_dm', senderOpenDingtalkId: 'Dabcdef123456' }, '好的'),
-      ['chat', '+messages-send', '--as', 'user', '--open-dingtalk-id', 'Dabcdef123456', '--markdown', '好的', '--yes', '-f', 'json']
+      dmArgs,
+      ['chat', '+messages-send', '--as', 'user', '--open-dingtalk-id', validOpenId, '--markdown', '好的', '--yes', '-f', 'json']
     );
-    // Non-D openDingTalkId falls back to conversationId (--group) instead of failing DWS validation
+    assert.equal(formatDwsReplyRoute({ scope: 'direct', senderOpenDingtalkId: validOpenId }, dmArgs), 'scope=direct --open-dingtalk-id DAA…AiE');
+    // Non-canonical D-prefixed openDingTalkId falls back to real conversationId (--group)
     assert.deepEqual(
-      buildDwsReplyArgs({ scope: 'direct', conversationId: 'cid_dm_only', senderOpenDingtalkId: 'staff_123' }, '收到'),
+      buildDwsReplyArgs({ scope: 'direct', conversationId: 'cid_dm_only', senderOpenDingtalkId: 'Dabcdef123456' }, '收到'),
       ['chat', '+messages-send', '--as', 'user', '--group', 'cid_dm_only', '--markdown', '收到', '--yes', '-f', 'json']
     );
-    // Only senderUserId falls back to --user
+    // Synthesized conversationId equal to senderUserId must NOT be passed to --group
     assert.deepEqual(
-      buildDwsReplyArgs({ scope: 'direct', senderUserId: '012345' }, '收到'),
+      buildDwsReplyArgs({ scope: 'direct', conversationId: '012345', senderUserId: '012345' }, '收到'),
       ['chat', '+messages-send', '--as', 'user', '--user', '012345', '--markdown', '收到', '--yes', '-f', 'json']
+    );
+    // Synthesized conversationId equal to invalid openDingTalkId must fail locally instead of hitting --group/--open-dingtalk-id
+    assert.throws(
+      () => buildDwsReplyArgs({ scope: 'direct', conversationId: 'Dabcdef123456', senderOpenDingtalkId: 'Dabcdef123456' }, '收到'),
+      /openDingTalkId/
+    );
+    // Group event missing real conversationId must fail locally
+    assert.throws(
+      () => buildDwsReplyArgs({ scope: 'group', conversationId: '012345', senderUserId: '012345' }, '收到'),
+      /conversation_id/
     );
     assert.deepEqual(
       buildDwsReplyArgs(

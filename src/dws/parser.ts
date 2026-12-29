@@ -372,12 +372,50 @@ export function isSelfSentEvent(event: DingTalkImEvent, self?: DwsSelfIdentity):
   return false;
 }
 
+function unescapeCurrentDOpenDingTalkID(value: string): string | null {
+  let out = '';
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i];
+    if (ch !== 'i') {
+      if (!/[0-9A-Za-z]/.test(ch)) return null;
+      out += ch;
+      continue;
+    }
+    if (i + 1 >= value.length) return null;
+    i += 1;
+    const next = value[i];
+    if (next === 'i') out += 'i';
+    else if (next === 'P') out += '+';
+    else if (next === 'S') out += '/';
+    else if (next === 'E') out += '=';
+    else return null;
+  }
+  return out;
+}
+
+function escapeCurrentDOpenDingTalkID(value: string): string {
+  let out = '';
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i];
+    if (ch === 'i') out += 'ii';
+    else if (ch === '+') out += 'iP';
+    else if (ch === '/') out += 'iS';
+    else if (ch === '=') out += 'iE';
+    else out += ch;
+  }
+  return out;
+}
+
 export function looksLikeOpenDingTalkId(value: string): boolean {
   const trimmed = value.trim();
-  if (trimmed.length < 6) return false;
-  if (trimmed.startsWith('cid')) return false;
-  if (/\s/.test(trimmed)) return false;
-  return trimmed.startsWith('D');
+  if (trimmed.length < 2 || !trimmed.startsWith('D')) return false;
+  const encoded = unescapeCurrentDOpenDingTalkID(trimmed.slice(1));
+  if (!encoded) return false;
+  const ciphertext = Buffer.from(encoded, 'base64');
+  if (ciphertext.length === 0 || ciphertext.length % 8 !== 0) return false;
+  const canonicalB64 = ciphertext.toString('base64');
+  if (canonicalB64 !== encoded) return false;
+  return escapeCurrentDOpenDingTalkID(canonicalB64) === trimmed.slice(1);
 }
 
 export interface DwsReplyTarget {
@@ -386,6 +424,23 @@ export interface DwsReplyTarget {
   senderOpenDingtalkId?: string;
   senderUserId?: string;
   replyToMessageId?: string;
+}
+
+export function formatDwsReplyRoute(target: DwsReplyTarget, args: string[]): string {
+  const flag = args.includes('--open-dingtalk-id')
+    ? '--open-dingtalk-id'
+    : args.includes('--group')
+      ? '--group'
+      : args.includes('--user')
+        ? '--user'
+        : '(unknown)';
+  const idx = args.indexOf(flag);
+  const rawVal = idx >= 0 && idx + 1 < args.length ? args[idx + 1] : '';
+  const masked =
+    rawVal.length <= 6
+      ? rawVal ? '***' : ''
+      : `${rawVal.slice(0, 3)}…${rawVal.slice(-3)}`;
+  return `scope=${target.scope} ${flag} ${masked}`.trim();
 }
 
 export function buildDwsReplyArgs(
@@ -402,13 +457,17 @@ export function buildDwsReplyArgs(
   const convId = (target.conversationId || '').trim();
   const openId = (target.senderOpenDingtalkId || '').trim();
   const userId = (target.senderUserId || '').trim();
+  // parseDwsNdjsonLine may fall back conversationId to senderOpenDingtalkId/senderUserId
+  // when an incoming event lacks conversation_id; never forward a sender ID to --group.
+  const realConvId =
+    convId && convId !== openId && convId !== userId ? convId : '';
 
-  if (useQuoteReply && target.scope === 'group' && convId && target.replyToMessageId) {
+  if (useQuoteReply && target.scope === 'group' && realConvId && target.replyToMessageId) {
     args.push(
       'chat',
       '+messages-reply',
       '--group',
-      convId,
+      realConvId,
       '--message-id',
       target.replyToMessageId,
       '--markdown',
@@ -421,7 +480,7 @@ export function buildDwsReplyArgs(
   }
 
   if (target.scope === 'group') {
-    if (!convId) {
+    if (!realConvId) {
       throw new Error('缺少真实 conversation_id，拒绝发送群回复');
     }
     args.push(
@@ -430,7 +489,7 @@ export function buildDwsReplyArgs(
       '--as',
       'user',
       '--group',
-      convId,
+      realConvId,
       '--markdown',
       content,
       '--yes',
@@ -457,14 +516,14 @@ export function buildDwsReplyArgs(
     return args;
   }
 
-  if (convId) {
+  if (realConvId) {
     args.push(
       'chat',
       '+messages-send',
       '--as',
       'user',
       '--group',
-      convId,
+      realConvId,
       '--markdown',
       content,
       '--yes',
@@ -492,20 +551,7 @@ export function buildDwsReplyArgs(
   }
 
   if (openId) {
-    args.push(
-      'chat',
-      '+messages-send',
-      '--as',
-      'user',
-      '--open-dingtalk-id',
-      openId,
-      '--markdown',
-      content,
-      '--yes',
-      '-f',
-      'json'
-    );
-    return args;
+    throw new Error('单聊发送人的 openDingTalkId 不符合当前 D 版本格式，且缺少真实 conversation_id 或 userId，拒绝发送');
   }
 
   throw new Error('缺少真实会话或用户 ID，拒绝发送单聊回复');

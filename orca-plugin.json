@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "oneinone",
   "name": "oneinone 钉钉 Bot 桥接",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "将钉钉官方 dws 全量消息与截图直接接入你的 Orca Bot：一键挂载 dingtalk MCP 工具，由 Orca Bot 负责分诊、转派其他 Bot 与回复钉钉。",
   "repository": "https://github.com/chenzhi-clude/oneinone",
   "license": "MIT",

@@ -270,7 +270,7 @@ export class DingTalkMcpServer {
           capabilities: { tools: {} },
           serverInfo: {
             name: 'oneinone-dingtalk',
-            version: '0.2.3'
+            version: '0.2.4'
           }
         }
       };

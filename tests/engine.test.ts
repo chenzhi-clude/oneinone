@@ -244,7 +244,7 @@ describe('OneInOneEngine Bot Bridge integration', () => {
 
     try {
       await engine.init({ mcpPort: 0, dwsPath: 'dws', targetBot: '钉钉总管', replyMode: 'auto' });
-      const realOpenId = 'Dabcdefgh12345678';
+      const realOpenId = 'DAAAAAAAAAAAiE';
       const delivery = await engine.handleBatch({
         batchId: 'b_real_dm',
         scope: 'direct',
@@ -286,6 +286,23 @@ describe('OneInOneEngine Bot Bridge integration', () => {
       assert.equal(engine.getSnapshot().drafts.length, 0);
       assert.equal(engine.getSnapshot().deliveries[0].status, 'replied');
 
+      // Direct reply without request_id routes cid_ to --group and plain userId to --user
+      const byCid = await engine.handleMcpReply({
+        scope: 'direct',
+        target_id: 'cid_dm_direct_fallback',
+        markdown: '通过会话ID回复'
+      });
+      assert.equal(byCid.ok, true);
+      assert.equal(dwsSent[1][dwsSent[1].indexOf('--group') + 1], 'cid_dm_direct_fallback');
+
+      const byUser = await engine.handleMcpReply({
+        scope: 'direct',
+        target_id: 'staff_direct_01',
+        markdown: '通过userId回复'
+      });
+      assert.equal(byUser.ok, true);
+      assert.equal(dwsSent[2][dwsSent[2].indexOf('--user') + 1], 'staff_direct_01');
+
       // Simulated test message in confirm mode must NOT call real dws
       await engine.updateConfig({ replyMode: 'confirm' });
       const simDelivery = await engine.simulateToBot({ scope: 'group', senderName: '测试同事', text: '测试' });
@@ -294,7 +311,7 @@ describe('OneInOneEngine Bot Bridge integration', () => {
       assert.equal(simReply.status, 'pending_approval');
       const approved = await engine.approveReplyDraft(simReply.draft_id!);
       assert.equal(approved.status, 'sent');
-      assert.equal(dwsSent.length, 1, 'simulated draft approval must not call real dws');
+      assert.equal(dwsSent.length, 3, 'simulated draft approval must not call real dws');
     } finally {
       await engine.shutdown();
       rmSync(tempRoot, { recursive: true, force: true });

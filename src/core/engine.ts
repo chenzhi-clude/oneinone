@@ -28,7 +28,13 @@ import {
 import { defaultExecFile, DwsClient, DwsListenerSupervisor, resolveDwsBinary, resolveOrcaBinary } from '../dws/client.ts';
 import type { ExecFileFn } from '../dws/client.ts';
 import { DwsMediaDownloader } from '../dws/media.ts';
-import { isSelfSentEvent, looksLikeOpenDingTalkId } from '../dws/parser.ts';
+import {
+  buildDwsReplyArgs,
+  formatDwsReplyRoute,
+  isSelfSentEvent,
+  looksLikeOpenDingTalkId
+} from '../dws/parser.ts';
+import type { DwsReplyTarget } from '../dws/parser.ts';
 import { MessageDebouncer } from '../pipeline/debouncer.ts';
 import {
   attachDingTalkToolToBot,
@@ -73,6 +79,37 @@ function extractTargetId(batch: MessageBatch): string {
     return batch.senderOpenDingtalkId;
   }
   return batch.conversationId || batch.senderUserId || batch.senderOpenDingtalkId;
+}
+
+function buildReplyTarget(
+  scope: ChatScope,
+  targetId: string,
+  meta?: { conversationId?: string; openDingTalkId?: string; senderUserId?: string }
+): DwsReplyTarget {
+  if (scope === 'group') {
+    return {
+      scope: 'group',
+      conversationId: meta?.conversationId || targetId,
+      senderOpenDingtalkId: meta?.openDingTalkId,
+      senderUserId: meta?.senderUserId
+    };
+  }
+  const hasMeta = Boolean(meta?.conversationId || meta?.openDingTalkId || meta?.senderUserId);
+  if (hasMeta) {
+    return {
+      scope: 'direct',
+      conversationId: meta?.conversationId,
+      senderOpenDingtalkId: meta?.openDingTalkId || (looksLikeOpenDingTalkId(targetId) ? targetId : undefined),
+      senderUserId: meta?.senderUserId
+    };
+  }
+  if (looksLikeOpenDingTalkId(targetId)) {
+    return { scope: 'direct', senderOpenDingtalkId: targetId };
+  }
+  if (targetId.startsWith('cid')) {
+    return { scope: 'direct', conversationId: targetId };
+  }
+  return { scope: 'direct', senderUserId: targetId };
 }
 
 function isSimulatedTarget(id: string): boolean {
@@ -614,31 +651,22 @@ export class OneInOneEngine {
       }
 
       const dwsPath = resolveDwsBinary(this.config.dwsPath) || this.config.dwsPath || 'dws';
+      const replyTarget = buildReplyTarget(scope, targetId, matched);
+      let routeHint = `scope=${scope}`;
       try {
-        await this.dwsClient.sendReply(
-          dwsPath,
-          this.config.dwsProfile,
-          scope === 'group'
-            ? { scope: 'group', conversationId: matched?.conversationId || targetId }
-            : {
-                scope: 'direct',
-                conversationId: matched?.conversationId,
-                senderOpenDingtalkId: matched?.openDingTalkId || (looksLikeOpenDingTalkId(targetId) ? targetId : undefined),
-                senderUserId: matched?.senderUserId
-              },
-          markdown
-        );
+        routeHint = formatDwsReplyRoute(replyTarget, buildDwsReplyArgs(replyTarget, markdown, this.config.dwsProfile));
+        await this.dwsClient.sendReply(dwsPath, this.config.dwsProfile, replyTarget, markdown);
         if (matched) {
           matched.status = 'replied';
           matched.updatedAt = Date.now();
           await this.store.saveDeliveries(this.deliveries);
         }
-        await this.addDiagnostic('info', 'reply', `已自动回复钉钉 (${scope}:${targetId})`);
+        await this.addDiagnostic('info', 'reply', `已自动回复钉钉 (${routeHint})`);
         this.emitState();
         return { ok: true, status: 'sent', target_id: targetId };
       } catch (err) {
         const msg = redactSecrets(err instanceof Error ? err.message : String(err));
-        await this.addDiagnostic('error', 'reply', `自动回复钉钉失败: ${msg}`);
+        await this.addDiagnostic('error', 'reply', `自动回复钉钉失败 (${routeHint}): ${msg}`);
         return { ok: false, error: msg };
       }
     }
@@ -704,20 +732,11 @@ export class OneInOneEngine {
     }
 
     const dwsPath = resolveDwsBinary(this.config.dwsPath) || this.config.dwsPath || 'dws';
+    const replyTarget = buildReplyTarget(draft.scope, draft.targetId, draft);
+    let routeHint = `scope=${draft.scope}`;
     try {
-      await this.dwsClient.sendReply(
-        dwsPath,
-        this.config.dwsProfile,
-        draft.scope === 'group'
-          ? { scope: 'group', conversationId: draft.conversationId || draft.targetId }
-          : {
-              scope: 'direct',
-              conversationId: draft.conversationId,
-              senderOpenDingtalkId: draft.openDingTalkId || (looksLikeOpenDingTalkId(draft.targetId) ? draft.targetId : undefined),
-              senderUserId: draft.senderUserId
-            },
-        text
-      );
+      routeHint = formatDwsReplyRoute(replyTarget, buildDwsReplyArgs(replyTarget, text, this.config.dwsProfile));
+      await this.dwsClient.sendReply(dwsPath, this.config.dwsProfile, replyTarget, text);
       draft.markdown = text;
       draft.status = 'sent';
       delete draft.error;
@@ -730,13 +749,13 @@ export class OneInOneEngine {
           await this.store.saveDeliveries(this.deliveries);
         }
       }
-      await this.addDiagnostic('info', 'reply', `已确认并回复钉钉 (${draft.scope}:${draft.targetId})`);
+      await this.addDiagnostic('info', 'reply', `已确认并回复钉钉 (${routeHint})`);
     } catch (err) {
       const msg = redactSecrets(err instanceof Error ? err.message : String(err));
       draft.status = 'failed';
       draft.error = msg;
       draft.updatedAt = Date.now();
-      await this.addDiagnostic('error', 'reply', `回复钉钉失败: ${msg}`);
+      await this.addDiagnostic('error', 'reply', `回复钉钉失败 (${routeHint}): ${msg}`);
       await this.store.saveDrafts(this.drafts);
       await this.updateStatusBar();
       this.emitState();
