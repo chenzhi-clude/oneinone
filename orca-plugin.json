@@ -1,8 +1,8 @@
 {
   "manifestVersion": 2,
-  "id": "oneinone",
+  "id": "dingtalk",
   "name": "钉钉 Bot 桥接",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "description": "将钉钉官方 dws 全量单聊/群聊消息与截图直接接入你的 Orca Bot：一键挂载 dingtalk MCP 工具，支持回复前确认或自动回发。",
   "repository": "https://github.com/chenzhi-clude/oneinone",
   "license": "MIT",
@@ -15,7 +15,7 @@
   "contributes": {
     "panels": [
       {
-        "id": "oneinone-dingtalk",
+        "id": "dingtalk-bridge",
         "title": "钉钉 Bot 桥接",
         "icon": "bot",
         "entry": "panel/index.html",
@@ -25,23 +25,23 @@
     ],
     "statusBarItems": [
       {
-        "id": "oneinone-status",
+        "id": "dingtalk-status",
         "text": "钉钉Bot: 待配置",
         "icon": "bot",
         "tone": "neutral",
         "tooltip": "钉钉 Bot 桥接",
         "alignment": "right",
-        "command": "oneinone.toggleListener"
+        "command": "dingtalk.toggleListener"
       }
     ],
     "commands": [
       {
-        "id": "oneinone.toggleListener",
+        "id": "dingtalk.toggleListener",
         "title": "钉钉 Bot 桥接: 启动/停止监听",
         "when": "global"
       },
       {
-        "id": "oneinone.openBot",
+        "id": "dingtalk.openBot",
         "title": "钉钉 Bot 桥接: 打开绑定的 Orca Bot",
         "when": "global"
       }

@@ -32,7 +32,7 @@ dws auth login
 
 ### 方式一：社区 Catalog 安装（推荐，支持自动更新）
 
-打开 Orca **设置 → 插件（Settings → Plugins）**，取消勾选「主题」筛选后搜索 **`钉钉 Bot 桥接`** 或 **`oneinone`**，点击安装即可。
+打开 Orca **设置 → 插件（Settings → Plugins）**，取消勾选「主题」筛选后搜索 **`钉钉 Bot 桥接`** 或 **`dingtalk`**，点击安装即可。
 
 - 后续发版会在 Orca 中自动检测并更新（若版本新增权限，会弹出 **Review update** 确认）。
 - 若此前通过 Git URL 安装过旧版本，在「已安装」中卸载旧副本并从社区 Catalog 安装一次即可切到自动更新源。
@@ -49,7 +49,7 @@ https://github.com/chenzhi-clude/oneinone
 
 ```sh
 # 原地升级到最新版本（无需卸载重装）
-orca plugin update chenzhi-clude.oneinone
+orca plugin update chenzhi-clude.dingtalk
 ```
 
 ### 方式三：本地开发调试

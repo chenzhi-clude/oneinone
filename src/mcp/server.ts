@@ -269,8 +269,8 @@ export class DingTalkMcpServer {
           protocolVersion: '2024-11-05',
           capabilities: { tools: {} },
           serverInfo: {
-            name: 'oneinone-dingtalk',
-            version: '0.2.5'
+            name: 'dingtalk',
+            version: '0.2.6'
           }
         }
       };

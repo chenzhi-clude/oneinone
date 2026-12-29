@@ -83,8 +83,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   };
 
   disposables.push(
-    orca.commands.register('oneinone.toggleListener', async () => toJsonSafe(await engine.toggleListeners())),
-    orca.commands.register('oneinone.openBot', async () => toJsonSafe({ opened: await engine.openBoundBot() }))
+    orca.commands.register('dingtalk.toggleListener', async () => toJsonSafe(await engine.toggleListeners())),
+    orca.commands.register('dingtalk.openBot', async () => toJsonSafe({ opened: await engine.openBoundBot() }))
   );
 
   registerPanel('state.get', () => engine.getSnapshot());
@@ -134,10 +134,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   // Kick off slow CLI discovery/env check after activate returns
   void engine.bootstrapBackground().catch(err => {
-    orca.log(`[oneinone] bootstrap warning: ${err instanceof Error ? err.message : String(err)}`);
+    orca.log(`[dingtalk] bootstrap warning: ${err instanceof Error ? err.message : String(err)}`);
   });
 
-  orca.log('oneinone worker activated (v0.2.5 Bot Bridge)');
+  orca.log('dingtalk worker activated (v0.2.6 Bot Bridge)');
 }
 
 export async function deactivate(): Promise<void> {

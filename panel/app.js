@@ -544,7 +544,7 @@
         <div class="hint">
           本插件已公开并接入 Orca 社区 Catalog。从社区目录安装后，Orca 会自动检测新版本并提示/静默更新；若此前通过 Git URL 安装，卸载旧副本并从社区目录重装一次即可。也可以随时用 CLI 原地升级（Linux 请用 <code>orca-ide</code>）：
         </div>
-        ${cmdBlock('orca plugin update chenzhi-clude.oneinone')}
+        ${cmdBlock('orca plugin update chenzhi-clude.dingtalk')}
       </section>
 
       <section class="card">
@@ -779,7 +779,7 @@
   });
 
   if (window.orca && window.orca.plugin && window.orca.plugin.on) {
-    window.orca.plugin.on('oneinone.state', snap => {
+    window.orca.plugin.on('dingtalk.state', snap => {
       if (snap) {
         applySnapshot(snap);
         const ae = document.activeElement;

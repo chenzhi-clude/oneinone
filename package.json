@@ -1,6 +1,6 @@
 {
-  "name": "oneinone",
-  "version": "0.2.5",
+  "name": "dingtalk",
+  "version": "0.2.6",
   "private": true,
   "type": "module",
   "license": "MIT",

@@ -422,7 +422,7 @@ describe('OneInOneEngine Bot Bridge integration', () => {
 
     // Handlers must be registered synchronously and callable
     assert.equal(mock.panelHandlers.has('state.get'), true);
-    assert.equal(mock.commands.has('oneinone.toggleListener'), true);
+    assert.equal(mock.commands.has('dingtalk.toggleListener'), true);
     const snap = (await mock.panelHandlers.get('state.get')!({})) as { config: { replyMode: string } };
     assert.equal(snap.config.replyMode, 'confirm');
 

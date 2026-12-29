@@ -487,7 +487,7 @@ export class OneInOneEngine {
     }
     const now = Date.now();
     const scope: ChatScope = input?.scope === 'direct' ? 'direct' : 'group';
-    const content = (input?.text || '这是一条来自 oneinone 的测试消息：请回复“已收到钉钉桥接测试”。').trim();
+    const content = (input?.text || '这是一条来自钉钉 Bot 桥接的测试消息：请回复“已收到钉钉桥接测试”。').trim();
     const images = (input?.imagePaths ?? [])
       .filter(Boolean)
       .map(p => ({ localPath: p, messageId: `sim_msg_${now}`, source: 'direct' as const, fileName: basename(p) }));
@@ -795,7 +795,7 @@ export class OneInOneEngine {
       this.mcpServer = new DingTalkMcpServer({
         port: this.config.mcpPort,
         token: this.mcpToken,
-        log: msg => this.orca.log(`[oneinone:mcp] ${msg}`),
+        log: msg => this.orca.log(`[dingtalk:mcp] ${msg}`),
         handlers: {
           onReply: input => this.handleMcpReply(input),
           onRecent: async ({ limit }) => {
@@ -862,7 +862,7 @@ export class OneInOneEngine {
     };
     this.diagnostics = [entry, ...this.diagnostics].slice(0, STORAGE_LIMITS.maxDiagnostics);
     try {
-      this.orca.log(`[oneinone:${stage}] ${entry.message}`);
+      this.orca.log(`[dingtalk:${stage}] ${entry.message}`);
     } catch {
       // ignore
     }
@@ -904,7 +904,7 @@ export class OneInOneEngine {
 
     try {
       await this.orca.host.call('statusBar.update', {
-        id: 'oneinone-status',
+        id: 'dingtalk-status',
         text,
         icon: 'bot',
         tone,
@@ -920,7 +920,7 @@ export class OneInOneEngine {
   private emitState(): void {
     if (this.disposed) return;
     try {
-      this.orca.panels.post('oneinone.state', toJsonSafe(this.getSnapshot()));
+      this.orca.panels.post('dingtalk.state', toJsonSafe(this.getSnapshot()));
     } catch {
       // ignore when no panel is open or worker is stopping
     }

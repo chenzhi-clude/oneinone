@@ -36,7 +36,7 @@ describe('DingTalkMcpServer', () => {
 
       const init = await postJson(url, { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
       assert.equal(init.status, 200);
-      assert.equal((init.json as { result: { serverInfo: { name: string } } }).result.serverInfo.name, 'oneinone-dingtalk');
+      assert.equal((init.json as { result: { serverInfo: { name: string } } }).result.serverInfo.name, 'dingtalk');
 
       const notif = await postJson(url, { jsonrpc: '2.0', method: 'notifications/initialized' });
       assert.equal(notif.status, 202);
