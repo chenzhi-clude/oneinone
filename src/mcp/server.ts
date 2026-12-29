@@ -50,7 +50,7 @@ const MCP_TOOLS = [
   },
   {
     name: 'dingtalk_status',
-    description: '查看当前 oneinone 钉钉监听状态、绑定 Bot、回复模式及待确认草稿数量。',
+    description: '查看当前钉钉 Bot 桥接的监听状态、绑定 Bot、回复模式及待确认草稿数量。',
     inputSchema: {
       type: 'object',
       properties: {}
@@ -270,7 +270,7 @@ export class DingTalkMcpServer {
           capabilities: { tools: {} },
           serverInfo: {
             name: 'oneinone-dingtalk',
-            version: '0.2.4'
+            version: '0.2.5'
           }
         }
       };

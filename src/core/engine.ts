@@ -909,8 +909,8 @@ export class OneInOneEngine {
         icon: 'bot',
         tone,
         tooltip: this.config.targetBot
-          ? `oneinone 已绑定 Bot「${this.config.targetBot}」，点击启停监听`
-          : 'oneinone 钉钉 Bot 桥接（点击启停监听）'
+          ? `钉钉 Bot 桥接 · 已绑定「${this.config.targetBot}」（点击启停监听）`
+          : '钉钉 Bot 桥接（点击启停监听）'
       });
     } catch {
       // ignore consent/shutdown errors
